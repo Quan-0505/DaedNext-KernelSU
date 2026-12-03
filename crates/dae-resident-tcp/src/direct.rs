@@ -12,7 +12,7 @@ pub use dae_resident_transport::{DirectTcpConnection, open_direct_tcp_connection
 use dae_resident_core::ResidentStopSignal;
 use dae_resident_core::{ResidentDataplaneMetrics, SharedResidentStopSignal};
 
-use super::relay_raw_tcp_streams_with_buffer_size;
+use super::duplex_relay::relay_raw_tcp_streams_with_accounting;
 
 #[derive(Default, Debug, Eq, PartialEq)]
 pub struct DirectTcpRelayStats {
@@ -27,6 +27,27 @@ pub async fn relay_tcp_direct_async(
     initial_payload: Vec<u8>,
     metrics: &ResidentDataplaneMetrics,
 ) -> Result<DirectTcpRelayStats, String> {
+    relay_tcp_with_accounting(inbound, direct, stop, initial_payload, Some(metrics)).await
+}
+
+/// Direct outbound traffic retains per-connection statistics but is excluded
+/// from the shared userspace proxy traffic totals.
+pub(crate) async fn relay_tcp_unmetered_async(
+    inbound: &mut TokioTcpStream,
+    direct: &mut TokioTcpStream,
+    stop: SharedResidentStopSignal,
+    initial_payload: Vec<u8>,
+) -> Result<DirectTcpRelayStats, String> {
+    relay_tcp_with_accounting(inbound, direct, stop, initial_payload, None).await
+}
+
+async fn relay_tcp_with_accounting(
+    inbound: &mut TokioTcpStream,
+    direct: &mut TokioTcpStream,
+    stop: SharedResidentStopSignal,
+    initial_payload: Vec<u8>,
+    metrics: Option<&ResidentDataplaneMetrics>,
+) -> Result<DirectTcpRelayStats, String> {
     let mut stats = DirectTcpRelayStats::default();
     if !initial_payload.is_empty() {
         direct
@@ -34,11 +55,13 @@ pub async fn relay_tcp_direct_async(
             .await
             .map_err(|err| format!("write sniffed client payload to direct TCP: {err}"))?;
         stats.client_to_direct += initial_payload.len();
-        metrics.add_upload(initial_payload.len());
+        if let Some(metrics) = metrics {
+            metrics.add_upload(initial_payload.len());
+        }
     }
     drop(initial_payload);
 
-    relay_raw_tcp_streams_with_buffer_size(
+    relay_raw_tcp_streams_with_accounting(
         inbound,
         direct,
         stop,
@@ -57,6 +80,80 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    // Exercise both users of the shared raw relay with the same metrics.
+    // Only the proxy transport contributes to overview totals.
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_tcp_accounting_excludes_direct_and_preserves_proxy_totals() {
+        let metrics = ResidentDataplaneMetrics::default();
+        for metered in [true, false] {
+            let (mut inbound, mut client) = tokio_tcp_pair().unwrap();
+            let (mut remote, mut upstream) = tokio_tcp_pair().unwrap();
+            let request = vec![7; 96 * 1024];
+            let response = vec![9; 128 * 1024];
+            let initial = b"sniffed".to_vec();
+            let expected_upload = initial.len() + request.len();
+            let expected_download = response.len();
+            let previous = metrics.traffic_counters();
+            let relay = async {
+                if metered {
+                    relay_tcp_direct_async(
+                        &mut inbound,
+                        &mut remote,
+                        ResidentStopSignal::shared(),
+                        initial.clone(),
+                        &metrics,
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    relay_tcp_unmetered_async(
+                        &mut inbound,
+                        &mut remote,
+                        ResidentStopSignal::shared(),
+                        initial.clone(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let client_io = async {
+                client.write_all(&request).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, response);
+            };
+            let upstream_io = async {
+                let mut got = Vec::new();
+                upstream.read_to_end(&mut got).await.unwrap();
+                assert_eq!(&got[..initial.len()], initial.as_slice());
+                assert_eq!(&got[initial.len()..], request.as_slice());
+                upstream.write_all(&response).await.unwrap();
+                upstream.shutdown().await.unwrap();
+            };
+            let (stats, (), ()) = time::timeout(Duration::from_secs(5), async {
+                tokio::join!(relay, client_io, upstream_io)
+            })
+            .await
+            .unwrap();
+            assert_eq!(stats.client_to_direct, expected_upload);
+            assert_eq!(stats.direct_to_client, expected_download);
+            let current = metrics.traffic_counters();
+            let expected = if metered {
+                (expected_upload as u64, expected_download as u64)
+            } else {
+                (0, 0)
+            };
+            assert_eq!(
+                (
+                    current.upload_total - previous.upload_total,
+                    current.download_total - previous.download_total
+                ),
+                expected,
+            );
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn resident_direct_async_relay_preserves_sniffed_initial_payload() {
