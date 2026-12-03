@@ -9,7 +9,7 @@ pub async fn handle_direct_tcp_connection_async(
     selection: TcpDirectSelection,
     stop: SharedResidentStopSignal,
     mut sniff: TcpSniffReport,
-    metrics: &ResidentDataplaneMetrics,
+    _metrics: &ResidentDataplaneMetrics,
 ) -> Result<Value, String> {
     let direct = open_direct_tcp_connection_async(
         selection.route.dial_target.clone(),
@@ -25,8 +25,13 @@ pub async fn handle_direct_tcp_connection_async(
     let mut direct_stream = TokioTcpStream::from_std(stream)
         .map_err(|err| format!("adopt async direct TCP stream: {err}"))?;
     let initial_payload = sniff.take_payload();
-    let stats =
-        relay_tcp_direct_async(inbound, &mut direct_stream, stop, initial_payload, metrics).await?;
+    let stats = super::direct::relay_tcp_unmetered_async(
+        inbound,
+        &mut direct_stream,
+        stop,
+        initial_payload,
+    )
+    .await?;
     Ok(direct_tcp_finished_event(
         peer,
         original_dst,

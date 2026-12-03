@@ -1,0 +1,38 @@
+name: TCP traffic accounting regression
+
+on:
+  push:
+    branches: [fix/direct-tcp-traffic-accounting]
+  pull_request:
+    paths:
+      - 'crates/dae-resident-tcp/**'
+      - '.github/workflows/tcp-traffic-accounting.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tcp-accounting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies and Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm cmake perl pkg-config libssl-dev
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - name: Check formatting of changed Rust files
+        run: |
+          rustfmt +1.100.0 --edition 2024 --check \
+            crates/dae-resident-tcp/src/direct.rs \
+            crates/dae-resident-tcp/src/direct_sniffing.rs \
+            crates/dae-resident-tcp/src/duplex_relay/raw_tcp.rs
+      - name: Test direct relay accounting and existing TCP regressions
+        run: cargo +1.100.0 test --locked -p dae-resident-tcp --lib
