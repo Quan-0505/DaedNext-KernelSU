@@ -203,7 +203,7 @@ impl RawTcpRelayDriver {
         cx: &mut Context<'_>,
         inbound: &mut TokioTcpStream,
         direct: &mut TokioTcpStream,
-        metrics: &ResidentDataplaneMetrics,
+        metrics: Option<&ResidentDataplaneMetrics>,
     ) -> Poll<Result<bool, String>> {
         let upload = match self.upload.poll(
             cx,
@@ -237,7 +237,9 @@ impl RawTcpRelayDriver {
                 .stats
                 .client_to_direct
                 .saturating_add(upload.completed_bytes);
-            metrics.add_upload(upload.completed_bytes);
+            if let Some(metrics) = metrics {
+                metrics.add_upload(upload.completed_bytes);
+            }
         }
         if let Some(download) = download
             && download.completed_bytes > 0
@@ -246,7 +248,9 @@ impl RawTcpRelayDriver {
                 .stats
                 .direct_to_client
                 .saturating_add(download.completed_bytes);
-            metrics.add_download(download.completed_bytes);
+            if let Some(metrics) = metrics {
+                metrics.add_download(download.completed_bytes);
+            }
         }
         if download.is_some_and(|state| state.complete) {
             return Poll::Ready(Ok(true));
@@ -285,6 +289,18 @@ pub async fn relay_raw_tcp_streams_with_buffer_size(
     stop: SharedResidentStopSignal,
     stats: DirectTcpRelayStats,
     metrics: &ResidentDataplaneMetrics,
+    buffer_size: usize,
+) -> Result<DirectTcpRelayStats, String> {
+    relay_raw_tcp_streams_with_accounting(inbound, direct, stop, stats, Some(metrics), buffer_size)
+        .await
+}
+
+pub(crate) async fn relay_raw_tcp_streams_with_accounting(
+    inbound: &mut TokioTcpStream,
+    direct: &mut TokioTcpStream,
+    stop: SharedResidentStopSignal,
+    stats: DirectTcpRelayStats,
+    metrics: Option<&ResidentDataplaneMetrics>,
     buffer_size: usize,
 ) -> Result<DirectTcpRelayStats, String> {
     let mut driver = RawTcpRelayDriver::with_buffer_size(stats, buffer_size);
