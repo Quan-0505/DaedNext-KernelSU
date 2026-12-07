@@ -446,7 +446,7 @@ index 00000000..2531834d
 +        .map_err(|e| e.to_string())?
 +}
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager.rs b/crates/dae-daemon/src/daed_product/runtime_manager.rs
-index 061d3b36..186437c9 100644
+index 061d3b36..48099aec 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager.rs
 @@ -370,6 +370,9 @@ impl ProductRuntimeManager {
@@ -459,8 +459,34 @@ index 061d3b36..186437c9 100644
          let interface_recovery = ProductRuntimeInterfaceRecoverySupervisor::start(
              coordinator.clone(),
              domain.lifecycle().clone(),
-@@ -486,14 +489,40 @@ fn reload_prepared_product_runtime_with_config_content(
+@@ -481,19 +484,65 @@ fn reload_prepared_product_runtime_with_config_content(
+     latency_seed: &[Value],
+     snapshot: Option<&ProductRuntimeApplySnapshot>,
+ ) -> Result<RuntimeStartOutcome, String> {
+-    let _lifecycle = lifecycle
++    let lifecycle_guard = lifecycle
+         .lock()
          .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
++    activate_prepared_product_runtime(
++        &lifecycle_guard,
++        inner,
++        prepared,
++        config_content,
++        source,
++        latency_seed,
++        snapshot,
++    )
++}
++
++fn activate_prepared_product_runtime(
++    _lifecycle_guard: &std::sync::MutexGuard<'_, ()>,
++    inner: &Arc<Mutex<ProductRuntimeState>>,
++    prepared: PreparedProductRuntime,
++    config_content: Option<Arc<str>>,
++    source: &str,
++    latency_seed: &[Value],
++    snapshot: Option<&ProductRuntimeApplySnapshot>,
++) -> Result<RuntimeStartOutcome, String> {
      let config = Arc::clone(prepared.config());
      let desired_identity = prepared.transition_identity();
 +    if inner
@@ -501,7 +527,7 @@ index 061d3b36..186437c9 100644
          }
      };
      match transition {
-@@ -530,6 +559,20 @@ fn reload_prepared_product_runtime_with_config_content(
+@@ -530,6 +579,20 @@ fn reload_prepared_product_runtime_with_config_content(
      }
  }
  
@@ -522,7 +548,7 @@ index 061d3b36..186437c9 100644
  fn process_baseline_after_physical_start(
      previous: Option<&Config>,
      desired: &Config,
-@@ -742,8 +785,10 @@ fn replace_prepared_product_runtime_with_config_content(
+@@ -742,8 +805,10 @@ fn replace_prepared_product_runtime_with_config_content(
          .restore_cache
          .then(|| previous_dns_reload_snapshot.clone())
          .flatten();
@@ -535,7 +561,7 @@ index 061d3b36..186437c9 100644
      let previous_cleanup_report = if previous_runtime_was_running {
          cleanup_replacement_before_start(inner, lifecycle_epoch, previous_runtime)?
      } else {
-@@ -762,6 +807,10 @@ fn replace_prepared_product_runtime_with_config_content(
+@@ -762,6 +827,10 @@ fn replace_prepared_product_runtime_with_config_content(
          Ok((runtime, mut report)) => {
              if let Value::Object(report) = &mut report {
                  report.insert("transition".to_owned(), json!(transition.name()));
@@ -546,7 +572,7 @@ index 061d3b36..186437c9 100644
                  report.insert(
                      "previousRuntimeCleanup".to_owned(),
                      previous_cleanup_report.clone().unwrap_or(Value::Null),
-@@ -987,6 +1036,10 @@ impl ProductRuntimeManager {
+@@ -987,6 +1056,10 @@ impl ProductRuntimeManager {
          }
          let mut rendered = snapshot.render();
          if let Value::Object(object) = &mut rendered {
@@ -557,7 +583,7 @@ index 061d3b36..186437c9 100644
              object.insert("pprof".to_owned(), self.pprof_runtime.status());
          }
          rendered
-@@ -1073,6 +1126,13 @@ impl ProductRuntimeManager {
+@@ -1073,6 +1146,13 @@ impl ProductRuntimeManager {
              .unwrap_or(u64::MAX)
      }
  
@@ -572,19 +598,22 @@ index 061d3b36..186437c9 100644
          self.inner()
              .lock()
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
-index e1daf86f..333caa58 100644
+index e1daf86f..8faeff23 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
-@@ -142,7 +142,7 @@ fn reload_resident_interface_if_current(
+@@ -142,7 +142,10 @@ fn reload_resident_interface_if_current(
      request: &ResidentInterfaceRecoveryRequest,
      state: Option<&Path>,
  ) -> Result<(), String> {
 -    let (config, config_content) = {
++    let lifecycle_guard = lifecycle
++        .lock()
++        .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
 +    let (config, config_content, transition_identity) = {
          let inner = inner
              .lock()
              .map_err(|_| "product runtime manager lock poisoned".to_owned())?;
-@@ -171,9 +171,10 @@ fn reload_resident_interface_if_current(
+@@ -171,11 +174,12 @@ fn reload_resident_interface_if_current(
                  .clone()
                  .ok_or_else(|| "interface recovery active config is missing".to_owned())?,
              inner.config_content.clone(),
@@ -592,11 +621,15 @@ index e1daf86f..333caa58 100644
          )
      };
 -    let prepared = prepare_product_runtime_candidate(config)?;
+-    reload_prepared_product_runtime_with_config_content(
+-        lifecycle,
 +    let prepared = prepare_interface_recovery_candidate(config, transition_identity)?;
-     reload_prepared_product_runtime_with_config_content(
-         lifecycle,
++    activate_prepared_product_runtime(
++        &lifecycle_guard,
          inner,
-@@ -190,6 +191,19 @@ fn reload_resident_interface_if_current(
+         prepared,
+         config_content,
+@@ -190,6 +194,19 @@ fn reload_resident_interface_if_current(
      Ok(())
  }
  
@@ -616,7 +649,7 @@ index e1daf86f..333caa58 100644
  fn recovered_runtime_identity(
      inner: &Arc<Mutex<ProductRuntimeState>>,
      request: &ResidentInterfaceRecoveryRequest,
-@@ -235,6 +249,73 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
+@@ -235,6 +252,73 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
  mod tests {
      use super::*;
  

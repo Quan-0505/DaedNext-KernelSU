@@ -484,9 +484,29 @@ fn reload_prepared_product_runtime_with_config_content(
     latency_seed: &[Value],
     snapshot: Option<&ProductRuntimeApplySnapshot>,
 ) -> Result<RuntimeStartOutcome, String> {
-    let _lifecycle = lifecycle
+    let lifecycle_guard = lifecycle
         .lock()
         .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
+    activate_prepared_product_runtime(
+        &lifecycle_guard,
+        inner,
+        prepared,
+        config_content,
+        source,
+        latency_seed,
+        snapshot,
+    )
+}
+
+fn activate_prepared_product_runtime(
+    _lifecycle_guard: &std::sync::MutexGuard<'_, ()>,
+    inner: &Arc<Mutex<ProductRuntimeState>>,
+    prepared: PreparedProductRuntime,
+    config_content: Option<Arc<str>>,
+    source: &str,
+    latency_seed: &[Value],
+    snapshot: Option<&ProductRuntimeApplySnapshot>,
+) -> Result<RuntimeStartOutcome, String> {
     let config = Arc::clone(prepared.config());
     let desired_identity = prepared.transition_identity();
     if inner
