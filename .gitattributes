@@ -4,3 +4,4 @@
 
 /android/patches/*.patch -whitespace
 /android/module/webroot/kernelsu.js -whitespace
+/example.dae text eol=lf
