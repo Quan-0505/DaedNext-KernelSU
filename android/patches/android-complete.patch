@@ -1,9 +1,9 @@
 diff --git a/.gitattributes b/.gitattributes
 new file mode 100644
-index 00000000..beea8453
+index 00000000..d8ac1975
 --- /dev/null
 +++ b/.gitattributes
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,8 @@
 +
 +/android/** text=auto eol=lf
 +*.sh text eol=lf
@@ -11,6 +11,7 @@ index 00000000..beea8453
 +/android/patches/*.patch -whitespace
 +/android/module/webroot/kernelsu.js -whitespace
 +/example.dae text eol=lf
++*.rs text eol=lf
 diff --git a/Cargo.lock b/Cargo.lock
 index ce03b4e5..1abb4138 100644
 --- a/Cargo.lock
