@@ -319,7 +319,7 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
             .define("CMAKE_ASM_COMPILER_TARGET", &config.target);
     }
 
-    if !config.features.fips {
+    if config.target_os != "android" && !config.features.fips {
         if let Some(cc) = &config.env.cc {
             boringssl_cmake.define("CMAKE_C_COMPILER", cc);
         }
@@ -358,9 +358,8 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
             eprintln!("android toolchain={toolchain_file}");
             boringssl_cmake.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
 
-            // 21 is the minimum level tested. You can give higher value.
-            boringssl_cmake.define("CMAKE_SYSTEM_VERSION", "21");
-            boringssl_cmake.define("CMAKE_ANDROID_STL_TYPE", "c++_shared");
+            boringssl_cmake.define("ANDROID_PLATFORM", "android-24");
+            boringssl_cmake.define("ANDROID_STL", "c++_shared");
         }
 
         "macos" => {
@@ -701,8 +700,11 @@ fn build_boringssl_or_get_prebuilt(config: &Config) -> &Path {
                 .define("FIPS", "1");
         }
 
-        cfg.build_target("ssl").build();
-        let path = cfg.build_target("crypto").build();
+        // ssl already depends on crypto. Avoid configuring twice with the NDK.
+        let path = cfg.build_target("ssl").build();
+        if config.target_os != "android" {
+            cfg.build_target("crypto").build();
+        }
         let build_dir = path.join("build");
         if build_dir.exists() {
             build_dir
