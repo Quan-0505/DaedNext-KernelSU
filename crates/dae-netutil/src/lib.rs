@@ -14,5 +14,5 @@ pub use indexed_cache::IndexedCache;
 pub mod wire_random;
 pub use buffer_pool::{PooledBuffer, PooledBufferPoolStats, pool_stats};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod rtnetlink;

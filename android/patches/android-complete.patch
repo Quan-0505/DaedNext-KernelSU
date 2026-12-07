@@ -2446,6 +2446,30 @@ index d9910473..544db1f5 100644
          match File::open(PathBuf::from(parent).join(name)) {
              Ok(file) => return Ok(file),
              Err(err) => last_err = Some(err),
+diff --git a/crates/dae-netutil/Cargo.toml b/crates/dae-netutil/Cargo.toml
+index dc02ea03..07ecbd14 100644
+--- a/crates/dae-netutil/Cargo.toml
++++ b/crates/dae-netutil/Cargo.toml
+@@ -8,7 +8,7 @@ repository.workspace = true
+ [dependencies]
+ getrandom.workspace = true
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ libc.workspace = true
+ 
+ [dev-dependencies]
+diff --git a/crates/dae-netutil/src/lib.rs b/crates/dae-netutil/src/lib.rs
+index b530723c..798fff2a 100644
+--- a/crates/dae-netutil/src/lib.rs
++++ b/crates/dae-netutil/src/lib.rs
+@@ -14,5 +14,5 @@ pub use indexed_cache::IndexedCache;
+ pub mod wire_random;
+ pub use buffer_pool::{PooledBuffer, PooledBufferPoolStats, pool_stats};
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub mod rtnetlink;
 diff --git a/crates/dae-product-control/src/auth_crypto.rs b/crates/dae-product-control/src/auth_crypto.rs
 index 76d363a6..962e2350 100644
 --- a/crates/dae-product-control/src/auth_crypto.rs
