@@ -21,9 +21,7 @@
 
 > 当前版本处于 **alpha 测试阶段**。兼容性以已验证的设备、系统和实测范围为准。
 
-当前版本 **alpha11 / Manager 0.1.17**。核心同步 DaeNext 上游，并修复 Android eBPF 对端命名空间路径和蜂窝出口验证问题。KernelSU 已在一加 13 上实测，Magisk／APatch 通过隔离脚本测试。见 [跨设备适配说明](android/docs/DEVICE-ADAPTER.md)。
-
-本地待发布候选 **alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9** 同步 DaeNext 上游，带来原生分流查询、连接观察、节点批量操作、配置历史、DNS 排查和 WG 网络诊断。参见 [网络工具说明](android/docs/INSPECTOR.md) 和 [验证记录](android/docs/VALIDATION.md)。
+当前版本 **alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9**。同步 DaeNext 上游 60 个提交，缩减 Android eBPF 映射表，加上 DNS 规则干跑、直连 TCP 计数修正，以及原生诊断和分流工具。KernelSU 已在一加 13 上通过标准 ZIP 安装、整机重启和 Wi-Fi／5G 往返。见 [网络工具说明](android/docs/INSPECTOR.md) 和 [实测记录](android/docs/VALIDATION.md)。
 
 ## 项目简介
 
@@ -62,9 +60,9 @@ DaedNext-KernelSU 将 [DaeNext](https://github.com/ksong008/DaeNext) 的 Rust �
 | 内核能力 | 当前要求内核 5.17+，并具备兼容的 eBPF/TC、BTF、veth 与网络命名空间能力；版本达标仍须通过实际加载、挂载及流量验证。 |
 | 已验证设备 | 一加 13 / PJZ110，Android 17 / SDK 37。 |
 | 已验证内核 | `6.6.118-android15` AGKI，SELinux Enforcing。 |
-| 当前发布版本 | 安装包 `v0.1.0-alpha11`，Manager `0.1.17`，核心 `3.1.0-android-ksu.7`。 |
+| 当前发布版本 | 安装包 `v0.1.0-alpha12`，Manager `0.1.19`，核心 `3.1.0-android-ksu.9`。 |
 
-alpha11 在一加 13 上实测了从 alpha7 升级、蜂窝冷启动、Wi-Fi／5G 往返切换以及 Chrome 的 HTTPS 流量。原有账户、节点、订阅和 Wi-Fi 策略通过升级核对。
+alpha12 在一加 13 上实测通过标准 KernelSU ZIP 安装、蜂窝冷启动和 Wi-Fi／5G 往返，保留账户、配置、节点、订阅和 Wi-Fi 策略。测试覆盖 IPv4／IPv6 直连、仅 IPv4 的海外代理，以及 WireGuard IPv6 内网访问。
 
 当前设备的 cgroup attach 受到厂商内核限制，配置应避免 `pname()` 进程名路由。全部 UDP/QUIC、IPv6 场景、其他机型、Play 应用安装与付费购买不在本轮验收结论内。具体条件和证据摘要见 [实测记录](android/docs/VALIDATION.md)。
 
@@ -74,9 +72,14 @@ alpha11 在一加 13 上实测了从 alpha7 升级、蜂窝冷启动、Wi-Fi／5
 
 从 [Latest Release](https://github.com/Quan-0505/DaedNext-KernelSU/releases/latest) 下载 ARM64 ZIP，在 KernelSU 管理器中选择本地安装，完成后重启。
 
-当前发布安装包：[`DaedNext-KernelSU-v0.1.0-alpha11-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha11/DaedNext-KernelSU-v0.1.0-alpha11-arm64.zip)。Release 提供模块 ZIP 与独立 APK 两个附件。
+当前发布安装包：[`DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip)。Release 提供模块 ZIP 与独立 APK 两个附件。
 
-独立 App：[DaedNext-Manager-v0.1.17.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha11/DaedNext-Manager-v0.1.17.apk)。同一个 ZIP 内也包含 `manager/DaedNext-Manager.apk`。解压安装后，在 **KernelSU → 超级用户** 中允许 **DaedNext**，即可通过 App 管理现有模块。原有账户、节点、订阅和 Wi-Fi 名单直接保留；App 不会自动安装。详见 [Android 管理器说明](android/manager/README.md)。
+独立 App：[DaedNext-Manager-v0.1.19.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-Manager-v0.1.19.apk)。同一个 ZIP 内也包含 `manager/DaedNext-Manager.apk`。解压安装后，在 **KernelSU → 超级用户** 中允许 **DaedNext**，即可通过 App 管理现有模块。原有账户、节点、订阅和 Wi-Fi 名单直接保留；App 不会自动安装。详见 [Android 管理器说明](android/manager/README.md)。
+
+| 附件 | SHA-256 |
+| --- | --- |
+| ARM64 模块 ZIP | `c8b6392df63f0920fa069c9ab09ec4e1f8818fd069491d4382faacfdc9b3638e` |
+| Manager APK | `6605f7a831aa15857256785a42687b79a8906a5e3a66f41e72119b3eff38b2aa` |
 
 安装前停止其他透明代理核心或 VPN，避免重复接管流量。模块包含冲突检测，但不能代替对其他代理状态的检查。
 

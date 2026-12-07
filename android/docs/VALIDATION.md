@@ -1,14 +1,22 @@
 # Android 实测记录
 
-## alpha12 本地构建与验收 — 2026-12-07
+## alpha12 标准 KernelSU ZIP 安装与整机重启 — 2026-12-07
+
+- 一加 13 通过 `ksud module install` 安装发布 ZIP，退出码为 0。安装器保留独立数据目录并生成升级前备份。整机重启后约 41 秒报告开机完成，模块自动进入活动目录，核心自动启动。
+- 模块 `v0.1.0-alpha12`、核心 `3.1.0-android-ksu.9`、Manager `0.1.19` 均与审核产物一致。配置物化及 SQLite quick-check 通过，活动配置、组绑定、节点和订阅集合及 Wi-Fi 策略核对一致，SQLite 无已删除句柄。
+- 蜂窝 TCX ingress/egress 自动挂载，四张未固定映射表均为 32,768 槽位，memlock 合计 19,928,768 B。开机日志无 verifier、netns 或 `tcp6: no alive dialer` 错误。
+- 国内站 IPv4/IPv6 HTTPS 均通过。海外 AAAA 得到 NODATA，裸海外 IPv6 被阻断，AI、通用代理与 Telegram 实际经 TCP IPv4。WireGuard 使用 IPv6 对端，内网访问及收发计数验证通过。已认证的分流预演、连接观察、DNS 和网络诊断接口正常。
+- 两次 Wi-Fi／5G 往返。遇到黑名单 Wi-Fi，DaedNext 释放 TCX 并移除临时数据面；切回蜂窝时恢复双向挂载，daemon PID 保持一致。首轮切换中的 TCP IPv4 可用性告警早于蜂窝恢复，带时间戳的第二轮未复现。复测结束于 5G。
+
+## alpha12 热部署与构建验证 — 2026-12-07
 
 - 候选版本为模块 `v0.1.0-alpha12`、核心 `3.1.0-android-ksu.9`、Manager `0.1.19`。
-- 一加 13 通过 USB 热部署。活动配置与节点绑定保持一致，配置物化和 SQLite quick-check 通过，未进行整机冷启动。
+- 一加 13 通过 USB 热部署。活动配置与节点绑定保持一致，配置物化和 SQLite quick-check 通过。
 - 蜂窝 TCX 双向挂载，国内双栈、海外仅 IPv4、WG IPv6 实测通过。Wi-Fi 命中旁路后无 DaedNext TCX 残留，切回蜂窝后恢复，daemon PID 保持一致。
 - 四张未固定映射表由 48,240,320 B 降至 19,928,768 B 内核 memlock。WAN egress 翻译后由 1,972 条降至 1,851 条。该指标不等同于 verifier 总探索量。
 - d1581 串行全量 Rust 测试 3,204 通过、7 跳过、0 失败；Android eBPF 专项 19 项通过。
 - 同签名 Manager 0.1.19 覆盖安装，匿名 Inspector 返回 401，已认证的预演、观察及 DNS 查询通过。直连 TCP 计数回归通过，手机实测代理下载计入总览。
-- 候选 ZIP SHA256 为 `c8b6392df63f0920fa069c9ab09ec4e1f8818fd069491d4382faacfdc9b3638e`，独立 APK SHA256 为 `6605f7a831aa15857256785a42687b79a8906a5e3a66f41e72119b3eff38b2aa`。待复核标准 ZIP 冷启动安装与开机接管。
+- 候选 ZIP SHA256 为 `c8b6392df63f0920fa069c9ab09ec4e1f8818fd069491d4382faacfdc9b3638e`，独立 APK SHA256 为 `6605f7a831aa15857256785a42687b79a8906a5e3a66f41e72119b3eff38b2aa`。
 
 ## Manager 0.1.19 / 核心 ksu.8 网络工具 — 2026-11-30
 
