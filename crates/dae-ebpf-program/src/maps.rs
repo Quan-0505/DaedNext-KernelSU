@@ -27,7 +27,7 @@ const PIN_BY_NAME: u32 = 1;
 // A full UDP connection map still follows the existing measured insert-failure path.
 const fn phone_map_entries(gateway: u32) -> u32 {
     if cfg!(feature = "android-fwmark") {
-        32_768
+        crate::abi::ANDROID_FLOW_MAP_MAX_ENTRIES
     } else {
         gateway
     }

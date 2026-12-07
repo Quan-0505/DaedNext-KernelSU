@@ -1,5 +1,8 @@
 #![no_std]
 
+/// Android limit for the unpinned flow and DNS projection caches.
+pub const ANDROID_FLOW_MAP_MAX_ENTRIES: u32 = 32_768;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BpfDaeParam {
