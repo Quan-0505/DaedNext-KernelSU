@@ -311,7 +311,7 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
         return boringssl_cmake;
     }
 
-    if should_use_cmake_cross_compilation(config) {
+    if config.target_os != "android" && should_use_cmake_cross_compilation(config) {
         boringssl_cmake
             .define("CMAKE_CROSSCOMPILING", "true")
             .define("CMAKE_C_COMPILER_TARGET", &config.target)
