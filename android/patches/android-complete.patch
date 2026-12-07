@@ -572,7 +572,7 @@ index 061d3b36..186437c9 100644
          self.inner()
              .lock()
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
-index e1daf86f..87d2ad0a 100644
+index e1daf86f..333caa58 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
 @@ -142,7 +142,7 @@ fn reload_resident_interface_if_current(
@@ -616,7 +616,7 @@ index e1daf86f..87d2ad0a 100644
  fn recovered_runtime_identity(
      inner: &Arc<Mutex<ProductRuntimeState>>,
      request: &ResidentInterfaceRecoveryRequest,
-@@ -235,6 +249,72 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
+@@ -235,6 +249,73 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
  mod tests {
      use super::*;
  
@@ -665,6 +665,7 @@ index e1daf86f..87d2ad0a 100644
 +                    None,
 +                    source,
 +                    &[],
++                    None,
 +                )
 +                .unwrap()
 +                .report

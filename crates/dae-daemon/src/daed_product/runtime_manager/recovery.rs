@@ -294,6 +294,7 @@ mod tests {
                     None,
                     source,
                     &[],
+                    None,
                 )
                 .unwrap()
                 .report
