@@ -1,14 +1,14 @@
 {
   "upstream": {
     "repository": "https://github.com/ksong008/DaeNext.git",
-    "commit": "c993cb1563ed3f5e4cc2ca1da57e35c6348e6386"
+    "commit": "3d55a5fedb13119471ed99fd3393bc82c266e510"
   },
   "panel": {
     "repository": "https://github.com/ksong008/DaedNext.git",
     "commit": "96e4b2af9be2193d0dc86a7e3709b360c1b082e6",
     "pnpm": "10.24.0"
   },
-  "daemonVersion": "3.1.0-android-ksu.8",
+  "daemonVersion": "3.1.0-android-ksu.9",
   "runtimeSeed": {
     "repository": "Quan-0505/DaedNext-KernelSU",
     "tag": "v0.1.0-alpha10",

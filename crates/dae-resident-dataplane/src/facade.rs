@@ -63,3 +63,17 @@ pub use super::host_routing_plan::{
 
 pub use super::inspector::routing_preview;
 pub use dae_resident_core::events::observation::snapshot as observation_snapshot;
+
+/// Compile the same DNS matchers as runtime startup without starting workers.
+pub fn validate_resident_dns_config(
+    config: &dae_config::Config,
+    asset_dirs: impl IntoIterator<Item = impl Into<std::path::PathBuf>>,
+) -> Result<(), String> {
+    let geodata = ResidentGeodataStore::new(asset_dirs);
+    dae_resident_dns::build_resident_dns_plan_with_refresh_interval(
+        config,
+        &geodata,
+        std::time::Duration::from_secs(60),
+    )
+    .map(|_| ())
+}

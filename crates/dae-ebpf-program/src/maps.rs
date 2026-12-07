@@ -23,6 +23,16 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 const PIN_NONE: u32 = 0;
 const PIN_BY_NAME: u32 = 1;
 
+// Size unpinned flow caches for a phone without changing any pinned map ABI.
+// A full UDP connection map still follows the existing measured insert-failure path.
+const fn phone_map_entries(gateway: u32) -> u32 {
+    if cfg!(feature = "android-fwmark") {
+        32_768
+    } else {
+        gateway
+    }
+}
+
 #[repr(transparent)]
 pub struct RawMap {
     def: UnsafeCell<bpf_map_def>,
@@ -114,7 +124,7 @@ static REDIRECT_TRACK: RawMap = RawMap::new(
     BPF_MAP_TYPE_LRU_HASH,
     size_of::<BpfRedirectKey>(),
     size_of::<BpfRedirectEntry>(),
-    65_536,
+    phone_map_entries(65_536),
     0,
     PIN_NONE,
 );
@@ -124,7 +134,7 @@ static REDIRECT_UDP: RawMap = RawMap::new(
     BPF_MAP_TYPE_LRU_HASH,
     size_of::<BpfRedirectKey>(),
     size_of::<BpfRedirectEntry>(),
-    65_536,
+    phone_map_entries(65_536),
     0,
     PIN_NONE,
 );
@@ -172,7 +182,7 @@ static DOMAIN_ROUTING_MAP: RawMap = RawMap::new(
     BPF_MAP_TYPE_LRU_HASH,
     size_of::<[u32; 4]>(),
     size_of::<BpfDomainRouting>(),
-    MAX_DOMAIN_ROUTING_NUM,
+    phone_map_entries(MAX_DOMAIN_ROUTING_NUM),
     0,
     PIN_NONE,
 );
@@ -216,7 +226,7 @@ static UDP_CONN_STATE_MAP: BtfMapDef<
     BpfTuplesKey,
     BpfUdpConnState,
     { BPF_MAP_TYPE_HASH as usize },
-    { MAX_DST_MAPPING_NUM as usize },
+    { phone_map_entries(MAX_DST_MAPPING_NUM) as usize },
 > = BtfMapDef::new();
 
 #[inline(always)]
