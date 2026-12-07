@@ -285,6 +285,12 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
     let src_path = get_boringssl_source_path(config);
     let mut boringssl_cmake = cmake::Config::new(src_path);
 
+    if config.target_os == "android" {
+        // The embedded build only needs ssl and crypto. The benchmark
+        // configuration tries to run regex probes on the Android target.
+        boringssl_cmake.define("BUILD_TESTING", "OFF");
+    }
+
     if config.env.cmake_toolchain_file.is_some() {
         return boringssl_cmake;
     }
