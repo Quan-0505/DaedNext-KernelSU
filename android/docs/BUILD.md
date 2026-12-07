@@ -85,3 +85,18 @@ cargo test --locked -p dae-daemon --lib production_runtime_owner::topology::test
 - Build Android module：手动构建锁定的核心与面板，复用运行时种子中的 Manager 和 geodata，并上传 ZIP Artifact。Release 在实机验收后发布。
 
 不要把 SSH 密码、订阅或手机数据库放进 Actions 变量或构建产物。GitHub Release 只上传模块 ZIP 和独立 APK 两个附件，不上传单独的 SHA256 文件；如需展示校验值，写在发布说明中。新版本在实机通过验收后再发布。
+
+
+## 原生网络工具回归
+
+核心接口修改后至少执行：
+
+```sh
+cargo test --locked -p dae-routing --lib userspace_matcher_matches_golden_fixture
+cargo test --locked -p dae-resident-core --lib opt_in_bounded_allowlist
+cargo test --locked -p dae-daemon --lib inspector_history
+python android/manager/test-inspector.py
+python android/manager/test-l10n.py
+```
+
+随后完整重建 Android 核心与 App。实机检查应包括：未认证接口拒绝、能力缺失提示、配置预演、解析错误位置、版本冲突、历史恢复草稿、临时节点批量操作及清理、活动 TCP 释放、UDP／DNS 事件、观察到期、核心 DNS 查询、Wi-Fi 策略直连与蜂窝代理。测试资源不能加入用户正在使用的群组或切换当前已选方案。

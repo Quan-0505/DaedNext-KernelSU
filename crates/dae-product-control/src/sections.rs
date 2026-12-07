@@ -209,29 +209,72 @@ pub fn update_section(
     } else {
         None
     };
-    let conn = match open_state_connection(state) {
-        Ok(conn) => conn,
-        Err(err) => return HttpResponse::json(500, json!({"error": err.to_string()})),
-    };
-    if let Some(name) = body.get("name").and_then(Value::as_str) {
+    let outcome = (|| -> io::Result<bool> {
+        let mut conn = open_state_connection(state)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sqlite_io_error)?;
+        ensure_history(&tx)?;
         let sql = format!(
-            "UPDATE {} SET name = ?1, version = version + 1 WHERE id = ?2",
+            "SELECT name, {}, version FROM {} WHERE id=?1",
+            kind.value_column(),
             kind.table()
         );
-        if let Err(err) = conn.execute(&sql, params![name, id]) {
-            return HttpResponse::json(400, json!({"error": err.to_string()}));
+        let old: Option<(String, String, i64)> = tx
+            .query_row(&sql, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(sqlite_io_error)?;
+        let Some((name, raw, version)) = old else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "resource not found",
+            ));
+        };
+        if let Some(expected) = body.get("expectedVersion").and_then(Value::as_i64) {
+            if expected != version {
+                return Ok(false);
+            }
         }
-    }
-    if let Some(value) = requested_value {
+        let new_name = body.get("name").and_then(Value::as_str).unwrap_or(&name);
+        let new_raw = requested_value.as_deref().unwrap_or(&raw);
+        if new_name == name && new_raw == raw {
+            return Ok(true);
+        }
+        if raw.len() > 1024 * 1024 || new_raw.len() > 1024 * 1024 {
+            return Err(io::Error::other("resource exceeds 1 MiB history limit"));
+        }
+        tx.execute("INSERT INTO app_resource_history(kind,resource_id,name,content,version) VALUES(?1,?2,?3,?4,?5)",params![kind.prefix(),id,name,raw,version]).map_err(sqlite_io_error)?;
         let sql = format!(
-            "UPDATE {} SET {} = ?1, version = version + 1 WHERE id = ?2",
+            "UPDATE {} SET name=?1, {}=?2, version=version+1 WHERE id=?3",
             kind.table(),
             kind.value_column()
         );
-        if let Err(err) = conn.execute(&sql, params![value, id]) {
-            return HttpResponse::json(400, json!({"error": err.to_string()}));
+        tx.execute(&sql, params![new_name, new_raw, id])
+            .map_err(sqlite_io_error)?;
+        tx.execute("DELETE FROM app_resource_history WHERE id NOT IN (SELECT id FROM app_resource_history ORDER BY id DESC LIMIT 100)",[]).map_err(sqlite_io_error)?;
+        tx.commit().map_err(sqlite_io_error)?;
+        Ok(true)
+    })();
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::json(
+                409,
+                json!({"error":"resource changed; refresh before saving"}),
+            );
+        }
+        Err(e) => {
+            return HttpResponse::json(
+                if e.kind() == io::ErrorKind::NotFound {
+                    404
+                } else {
+                    400
+                },
+                json!({"error":e.to_string()}),
+            );
         }
     }
+
     get_section(state, kind, id)
 }
 
@@ -256,10 +299,22 @@ pub fn delete_section(state: &Path, kind: SectionKind, id: i64) -> HttpResponse 
         Ok(false) => {}
         Err(err) => return HttpResponse::json(400, json!({"error": err.to_string()})),
     }
-    let sql = format!("DELETE FROM {} WHERE id = ?1", kind.table());
-    match conn.execute(&sql, params![id]) {
-        Ok(removed) => HttpResponse::json(200, json!({"removed": removed})),
-        Err(err) => HttpResponse::json(400, json!({"error": err.to_string()})),
+    let result = (|| -> io::Result<usize> {
+        let tx = conn.unchecked_transaction().map_err(sqlite_io_error)?;
+        ensure_history(&tx)?;
+        let sql = format!("DELETE FROM {} WHERE id=?1", kind.table());
+        let removed = tx.execute(&sql, params![id]).map_err(sqlite_io_error)?;
+        tx.execute(
+            "DELETE FROM app_resource_history WHERE kind=?1 AND resource_id=?2",
+            params![kind.prefix(), id],
+        )
+        .map_err(sqlite_io_error)?;
+        tx.commit().map_err(sqlite_io_error)?;
+        Ok(removed)
+    })();
+    match result {
+        Ok(removed) => HttpResponse::json(200, json!({"removed":removed})),
+        Err(err) => HttpResponse::json(400, json!({"error":err.to_string()})),
     }
 }
 
@@ -329,5 +384,37 @@ pub fn section_resource(
             }
             value
         }
+    }
+}
+
+fn ensure_history(conn: &rusqlite::Connection) -> io::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS app_resource_history(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,resource_id INTEGER NOT NULL,name TEXT NOT NULL,content TEXT NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);").map_err(sqlite_io_error)
+}
+pub fn section_history(
+    state: &Path,
+    kind: SectionKind,
+    id: i64,
+    request: &HttpRequest,
+) -> HttpResponse {
+    let result = (|| -> io::Result<Value> {
+        let conn = open_state_connection(state)?;
+        ensure_history(&conn)?;
+        let revision = request
+            .query
+            .get("revision")
+            .and_then(|v| v.first())
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(-1);
+        let mut stmt=conn.prepare("SELECT id,name,CASE WHEN ?3=-1 THEN '' ELSE content END,version,created_at FROM app_resource_history WHERE kind=?1 AND resource_id=?2 AND (?3=-1 OR id=?3) ORDER BY id DESC LIMIT 30").map_err(sqlite_io_error)?;
+        let rows=stmt.query_map(params![kind.prefix(),id,revision],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"content":r.get::<_,String>(2)?,"version":r.get::<_,i64>(3)?,"createdAt":r.get::<_,String>(4)?}))).map_err(sqlite_io_error)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(sqlite_io_error)?)
+        }
+        Ok(json!({"items":items,"limit":100,"automaticApply":false}))
+    })();
+    match result {
+        Ok(v) => HttpResponse::json(200, v),
+        Err(e) => HttpResponse::json(500, json!({"error":e.to_string()})),
     }
 }

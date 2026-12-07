@@ -53,6 +53,9 @@ pub(super) fn handle_api_request(
         }
         Err(err) => return HttpResponse::json(500, json!({"error": err.to_string()})),
     };
+    if let Some(response) = super::inspector::route(app, request, api_path) {
+        return response;
+    }
     match route {
         ProductApiRoute::UserMe => HttpResponse::json(200, user_resource(&user)),
         ProductApiRoute::PatchUser => api_patch_user(app, request, user),

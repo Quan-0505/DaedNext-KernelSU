@@ -1097,6 +1097,13 @@ impl ProductRuntimeManager {
             .unwrap_or(u64::MAX)
     }
 
+    pub(super) fn inspector_handle(&self) -> Option<Arc<ResidentProductionRuntimeReadHandle>> {
+        let inner = self.inner().lock().ok()?;
+        match inner.runtime.as_ref()? {
+            ProductRuntimeInstance::Resident(slot) => Some(slot.read_handle()),
+            _ => None,
+        }
+    }
     pub(super) fn active_generation(&self) -> Option<String> {
         self.inner()
             .lock()

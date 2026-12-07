@@ -17,6 +17,7 @@ mod userspace_matcher_tests {
                     ..Query::default()
                 };
                 let outbound = matcher.match_query(&parsed).unwrap();
+                assert_eq!(matcher.trace_query(&parsed).unwrap().1.outbound, outbound);
 
                 assert_eq!(outbound.to_string(), query["want"].as_str().unwrap());
             }

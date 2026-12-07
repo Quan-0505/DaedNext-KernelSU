@@ -45,6 +45,27 @@ impl ResidentProductionRuntimeReadHandle {
         self.running.store(false, Ordering::Release);
     }
 
+    pub(crate) fn inspector_connections(&self) -> Value {
+        if !self.running.load(Ordering::Acquire) {
+            return json!({"items":[],"total":0});
+        }
+        self.dataplane
+            .as_ref()
+            .map(|d| d.inspector_connections())
+            .unwrap_or(json!({"items":[],"total":0}))
+    }
+
+    pub(crate) async fn inspector_dns(&self, wire: Vec<u8>) -> Result<Value, String> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err("runtime stopped".into());
+        }
+        self.dataplane
+            .as_ref()
+            .ok_or("dataplane unavailable")?
+            .inspector_dns(wire)
+            .await
+    }
+
     pub(crate) fn product_state_summary(&self) -> Value {
         let running = self.running.load(Ordering::Acquire);
         let attach_backend = self

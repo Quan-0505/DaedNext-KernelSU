@@ -786,6 +786,10 @@ pub async fn handle_resident_dns_local_trace_async(
     .await;
     result.map(|mut result| {
         result.trace.transport_attempts = transport_attempts;
+        if dae_resident_core::events::observation::interested("dns_query_completed"){
+            let t=&result.trace;
+            dae_resident_core::events::observation::record(&serde_json::json!({"event":"dns_query_completed","qname":t.qname,"qtype":t.qtype,"cache":t.cache,"request_routing":t.request_routing,"response_routing":t.response_routing,"upstream":t.upstream,"rcode":t.rcode,"total_ms":t.total_ms}));
+        }
         result
     })
 }
@@ -810,14 +814,24 @@ async fn handle_resident_dns_request_async(
     if request.question_count() == 0 {
         return Err("DNS request has no question".to_owned());
     }
-    handle_resident_dns_request_without_preference(
+    let observed = dae_resident_core::events::observation::interested("dns_query_completed");
+    let started = std::time::Instant::now();
+    let response = handle_resident_dns_request_without_preference(
         plan,
         original_dst,
         payload,
         &request,
         asis_transport,
     )
-    .await
+    .await;
+    if observed {
+        if let Some(question) = request.questions().next() {
+            dae_resident_core::events::observation::record(
+                &serde_json::json!({"event":"dns_query_completed","qname":question.qname_to_canonical_string().unwrap_or_default(),"qtype":question.qtype(),"original_dst":original_dst.to_string(),"rcode":response.as_ref().ok().and_then(|r|dns_response_rcode(r)),"total_ms":started.elapsed().as_millis() as u64}),
+            );
+        }
+    }
+    response
 }
 
 async fn handle_resident_dns_request_without_preference(

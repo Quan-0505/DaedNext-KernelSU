@@ -3,6 +3,7 @@ use super::*;
 mod auth_user;
 mod collections;
 mod general;
+mod inspector;
 mod resources;
 mod router;
 mod storage;

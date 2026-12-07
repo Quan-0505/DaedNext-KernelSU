@@ -60,3 +60,6 @@ pub use super::host_routing_plan::{
     ResidentDomainSet, build_resident_userspace_routing_matcher, build_routing_plan,
     build_routing_plan_with_asset_dirs,
 };
+
+pub use super::inspector::routing_preview;
+pub use dae_resident_core::events::observation::snapshot as observation_snapshot;

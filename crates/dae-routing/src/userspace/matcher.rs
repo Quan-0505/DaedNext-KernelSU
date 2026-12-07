@@ -175,11 +175,25 @@ impl RoutingMatcher {
         Ok(domain_bitmap)
     }
 
+    /// Returns the compiled match-set index; it is not a source line number.
+    pub fn trace_query(&self, query: &Query) -> Result<(usize, MatchOutcome), RoutingError> {
+        let mut bitmap = vec![0; self.domain_bitmap_words()];
+        let domain_bitmap = self.prepare_domain_bitmap(query, &mut bitmap)?;
+        self.trace_query_prepared(query, domain_bitmap)
+    }
     pub(super) fn match_query_detail_with_prepared_domain_bitmap(
         &self,
         query: &Query,
         domain_bitmap: &[u32],
     ) -> Result<MatchOutcome, RoutingError> {
+        self.trace_query_prepared(query, domain_bitmap)
+            .map(|(_, outcome)| outcome)
+    }
+    fn trace_query_prepared(
+        &self,
+        query: &Query,
+        domain_bitmap: &[u32],
+    ) -> Result<(usize, MatchOutcome), RoutingError> {
         let mut good_subrule = false;
         let mut bad_rule = false;
         let mut must_rules_hit = false;
@@ -207,11 +221,14 @@ impl RoutingMatcher {
                         must_rules_hit = true;
                         continue;
                     }
-                    return Ok(MatchOutcome {
-                        outbound,
-                        mark: match_set.mark,
-                        must: match_set.must || must_rules_hit,
-                    });
+                    return Ok((
+                        index,
+                        MatchOutcome {
+                            outbound,
+                            mark: match_set.mark,
+                            must: match_set.must || must_rules_hit,
+                        },
+                    ));
                 }
                 bad_rule = false;
             }

@@ -6,6 +6,7 @@ use super::super::geodata::{GeodataResolutionReport, SharedResidentIpPrefixSet};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResidentRoutingPlan {
     pub matches: Vec<MatchSetBytes>,
+    pub rule_sources: Vec<String>,
     pub lpm_sets: Vec<SharedResidentIpPrefixSet>,
     pub domain_sets: Vec<ResidentDomainSet>,
     pub geodata_report: GeodataResolutionReport,

@@ -61,6 +61,15 @@ pub fn webui_route_audit_report() -> Value {
 
 pub fn webui_route_patterns() -> Vec<(&'static str, &'static str)> {
     vec![
+        ("GET", "/api/inspector/capabilities"),
+        ("GET", "/api/inspector/connections"),
+        ("GET", "/api/inspector/dns/events"),
+        ("POST", "/api/inspector/dns/query"),
+        ("POST", "/api/inspector/routing/trace"),
+        ("POST", "/api/inspector/config/validate"),
+        ("GET", "/api/configs/{id}/history"),
+        ("GET", "/api/dns/{id}/history"),
+        ("GET", "/api/routings/{id}/history"),
         ("GET", "/api/health"),
         ("GET", "/api/auth/status"),
         ("POST", "/api/auth/users"),

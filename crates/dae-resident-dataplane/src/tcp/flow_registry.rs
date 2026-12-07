@@ -18,6 +18,8 @@ struct Registry {
 struct Record {
     generation: u64,
     kind: &'static str,
+    peer: Option<SocketAddr>,
+    destination: Option<SocketAddr>,
     stop: SharedResidentStopSignal,
 }
 
@@ -57,6 +59,8 @@ impl ResidentTcpFlowRegistry {
             Record {
                 generation,
                 kind,
+                peer: None,
+                destination: None,
                 stop: Arc::clone(&stop),
             },
         );
@@ -86,6 +90,11 @@ impl ResidentTcpFlowRegistry {
         }
     }
 
+    pub(crate) fn observations(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let items:Vec<_>=state.flows.iter().rev().take(128).map(|(id,flow)|json!({"id":id,"generation":flow.generation,"kind":flow.kind,"peer":flow.peer.map(|p|p.to_string()),"destination":flow.destination.map(|p|p.to_string()),"active":true})).collect();
+        json!({"items":items,"total":state.flows.len(),"truncated":state.flows.len()>128})
+    }
     pub(crate) fn snapshot(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let mut generations = BTreeMap::<u64, usize>::new();
@@ -101,6 +110,19 @@ impl ResidentTcpFlowRegistry {
 }
 
 impl ResidentTcpFlowLease {
+    pub(crate) fn endpoints(&self, peer: SocketAddr, destination: Option<SocketAddr>) {
+        let mut state = self
+            .inner
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state.flows.get_mut(&self.inner.id) {
+            record.peer = Some(peer);
+            record.destination = destination;
+        }
+    }
+
     pub(crate) fn stop_handle(&self) -> SharedResidentStopSignal {
         Arc::clone(&self.inner.stop)
     }

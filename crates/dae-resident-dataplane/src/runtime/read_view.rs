@@ -110,6 +110,30 @@ impl ResidentDataplaneReadHandle {
         }
     }
 
+    pub fn inspector_connections(&self) -> Value {
+        self.owner.tcp_flows.observations()
+    }
+
+    pub async fn inspector_dns(&self, wire: Vec<u8>) -> Result<Value, String> {
+        let generation = self.coordinator.load();
+        let answer = crate::dns::handle_resident_dns_local_trace_async(
+            &generation.dns,
+            "223.5.5.5:53".parse().unwrap(),
+            &wire,
+        )
+        .await?;
+        let view = dae_dns::DnsPacketView::parse(&answer.response).map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        for record in view.answers().take(64) {
+            let record = record.map_err(|e| e.to_string())?;
+            records.push(json!({"name":record.name().to_canonical_string().map_err(|e|e.to_string())?,"type":record.qtype(),"ttl":record.ttl(),"value":record.ip().map(|ip|ip.to_string()).or_else(||record.cname_target().and_then(|n|n.to_canonical_string().ok()))}));
+        }
+        let t = answer.trace;
+        Ok(
+            json!({"scope":"active-runtime","originalDestination":"223.5.5.5:53","qname":t.qname,"qtype":t.qtype,"cache":t.cache,"requestRouting":t.request_routing,"responseRouting":t.response_routing,"upstream":t.upstream,"rcode":t.rcode,"elapsedMs":t.total_ms,"answers":records}),
+        )
+    }
+
     pub fn metrics_snapshot(&self) -> Value {
         let mut metrics = self.owner.metrics_snapshot();
         metrics["generationDrain"] = self.generation_drain.snapshot();

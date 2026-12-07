@@ -381,6 +381,7 @@ public final class MainActivity extends Activity {
         resourceHeading(4,L10n.tr("查看协议与延迟，管理独立和订阅节点。"));
         LinearLayout tools=card("");hint(tools,L10n.tr("导入节点、查看延迟，使用策略组管理代理出口。"));
         paired(tools,L10n.tr("导入节点链接"),this::importNodes,L10n.tr("策略组"),()->openWorkspace(6));
+        button(tools,L10n.tr("节点批量操作"),false,()->inspector("nodes"));
         button(tools,L10n.tr("刷新节点 / 延迟"),false,()->showPage(1));
         task(L10n.tr("正在读取节点…"),()->{
             JSONArray all=items(api.get("nodes")), subscribed=items(api.get("nodes?independent=false"));
@@ -469,7 +470,10 @@ public final class MainActivity extends Activity {
         try{return java.time.OffsetDateTime.parse(value).atZoneSameInstant(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm",Locale.getDefault()));}
         catch(Exception error){return L10n.tr("暂未更新");}
     }
+    private void inspector(String tool){startActivity(new Intent(this,InspectorActivity.class).putExtra("tool",tool));}
     private void loadWifi() {
+        button(content,L10n.tr("分流与连接工具"),false,()->inspector("menu"));
+        button(content,L10n.tr("网络诊断"),false,()->startActivity(new Intent(this,DiagnosticsActivity.class)));
         hint(card(L10n.tr("Wi-Fi 自动切换")),L10n.tr("黑名单中的 Wi-Fi 手机直连，名单外代理；白名单模式相反。移动数据策略独立。"));
         task(L10n.tr("正在读取网络策略…"),()->module.wifi(),info->{
             wifiConfig=new JSONObject(info.getJSONObject("config").toString());mode=wifiConfig.optString("mode","blacklist");
@@ -522,6 +526,8 @@ public final class MainActivity extends Activity {
         option(options,L10n.tr("Google 服务联网兼容"),status!=null&&status.optBoolean("googleNetworkCompat"),"google-network");
         hint(options,L10n.tr("Google 兼容只适用于已验证的 ColorOS 框架，保留原有选项。"));
         LinearLayout tools=card(L10n.tr("维护工具"));
+        button(tools,L10n.tr("网络工具与功能能力"),false,()->inspector("capabilities"));
+        button(tools,L10n.tr("网络诊断"),false,()->startActivity(new Intent(this,DiagnosticsActivity.class)));
         button(tools,L10n.tr("应用当前配置"),false,()->task(L10n.tr("正在应用配置…"),()->api.post("runtime/reload",new JSONObject()),j->{Toast.makeText(this,L10n.tr("配置已应用"),Toast.LENGTH_SHORT).show();refreshStatus(false);}));
         button(tools,L10n.tr("备份配置与名单"),false,()->task(L10n.tr("正在一致性备份，服务会短暂重启…"),()->module.command("backup"),value->{
             String path="";for(String line:value.split("\\r?\\n"))if(line.startsWith("/data/adb/daenext/backups/")&&line.endsWith(".tar.gz"))path=line;
@@ -529,11 +535,12 @@ public final class MainActivity extends Activity {
         }));
         button(tools,L10n.tr("查看运行日志"),false,()->task(L10n.tr("正在读取日志…"),()->module.command("logs"),value->textDialog(L10n.tr("运行日志 · 仅在本机显示"),value)));
         button(tools,L10n.tr("高级管理面板"),false,()->panel("/"));
-        hint(card("DaedNext Manager · 0.1.16"),L10n.tr("需要 Root 授权和 alpha7+ 模块。界面视觉参考 Opal，管理交互参考 NetProxy；保留你的账户与配置，不上传设备数据。"));
+        hint(card("DaedNext Manager · 0.1.19"),L10n.tr("需要 Root 授权和 alpha7+ 模块。界面视觉参考 Opal，管理交互参考 NetProxy；保留你的账户与配置，不上传设备数据。"));
     }
     // Native configuration workspace. Saving never implicitly reloads the runtime.
     private void loadConfigs() {
         resourceHeading(0,L10n.tr("一份配置，掌握连接的基础行为。"));
+        button(content,L10n.tr("配置校验与历史"),false,()->inspector("config"));
         LinearLayout top=card(L10n.tr("运行参数"));hint(top,L10n.tr("编辑核心参数和连通性探测。保存后，点击“应用当前配置”使修改生效。"));
         paired(top,L10n.tr("新建配置"),()->task(L10n.tr("正在准备配置…"),()->api.get("configs"),data->{
             JSONArray list=items(data);JSONObject template=null;
@@ -782,13 +789,15 @@ public final class MainActivity extends Activity {
         api.post("user/me/dae-config-file/preview",new JSONObject().put("content",candidate));
     }
     private void saveSection(String kind,JSONObject section,String raw){
-        task(L10n.tr("正在校验并保存…"),()->{validateSection(kind,raw);ensureSectionVersion(kind,section);return api.patch(kind+"/"+section.getLong("id"),new JSONObject().put(sectionKey(kind),raw));},j->{sectionDetails(kind,section.optLong("id"));Toast.makeText(this,L10n.tr("已保存，应用配置后生效"),Toast.LENGTH_LONG).show();});
+        task(L10n.tr("正在校验并保存…"),()->{validateSection(kind,raw);ensureSectionVersion(kind,section);return api.patch(kind+"/"+section.getLong("id"),new JSONObject().put(sectionKey(kind),raw).put("expectedVersion",section.optLong("version")));},j->{sectionDetails(kind,section.optLong("id"));Toast.makeText(this,L10n.tr("已保存，应用配置后生效"),Toast.LENGTH_LONG).show();});
     }
     private void sectionDetails(String kind,long id){
         task(L10n.tr("正在读取方案…"),()->new JSONObject().put("section",api.get(kind+"/"+id)).put("groups",api.get("groups?summary=true")),result->{
             JSONObject section=result.getJSONObject("section");resourceGroups=items(result.getJSONObject("groups"));
             content.removeAllViews();actions.clear();generation++;detailSection=section;detailKind=kind;pageTitle.setText(section.optString("name"));
             LinearLayout top=card(kind.equals("dns")?L10n.tr("DNS 解析"):L10n.tr("流量路由"));hint(top,section.optBoolean("selected")?L10n.tr("当前已选方案 · 修改后需应用配置"):L10n.tr("备用方案 · 可先编辑再选择"));
+            button(top,kind.equals("dns")?L10n.tr("DNS 排查"):L10n.tr("分流查询器"),false,()->inspector(kind.equals("dns")?"dns":"trace"));
+            button(top,L10n.tr("配置校验与历史"),false,()->inspector("config"));
             paired(top,L10n.tr("返回列表"),()->showPage(sectionPage(kind)),L10n.tr("完整文本"),()->sectionSourceForm(kind,section));
             try{if(kind.equals("dns"))dnsCards(section);else ruleCards(kind,section,"");}
             catch(Exception e){hint(card(L10n.tr("保留自定义内容")),L10n.tr("此方案包含复杂结构，可使用完整文本编辑；原文已保留。"));}

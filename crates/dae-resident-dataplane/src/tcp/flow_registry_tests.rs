@@ -12,6 +12,14 @@ async fn tcp_flow_handoff_keeps_stop_and_budget_until_actual_owner_finishes() {
             Some(admission.admitted(admission.acquire().await.unwrap())),
         )
         .unwrap();
+    lease.endpoints(
+        "127.0.0.1:4567".parse().unwrap(),
+        Some("1.1.1.1:443".parse().unwrap()),
+    );
+    assert_eq!(
+        registry.observations()["items"][0]["destination"],
+        "1.1.1.1:443"
+    );
     let true_owner = lease.clone();
     let stop = lease.stop_handle();
     drop(lease);
@@ -23,6 +31,12 @@ async fn tcp_flow_handoff_keeps_stop_and_budget_until_actual_owner_finishes() {
     assert!(registry.register(2, "tcp", None).is_err());
     drop(true_owner);
     assert_eq!(registry.snapshot()["active"], 0);
+    assert!(
+        registry.observations()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(registry.snapshot()["releasedTotal"], 1);
     assert_eq!(admission.snapshot()["used"], 0);
 }

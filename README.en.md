@@ -23,6 +23,8 @@
 
 The current release is **alpha11 / Manager 0.1.17**. It updates the upstream DaeNext core and fixes Android eBPF peer namespace resolution and cellular egress verification. KernelSU was tested on a OnePlus 13. Magisk and APatch passed isolated script tests. See the [device adapter contract](android/docs/DEVICE-ADAPTER.md).
 
+**Manager 0.1.19 / core 3.1.0-android-ksu.8** is in development. Native tools add routing previews, connection observations, batch node actions, configuration validation and history, core DNS queries and capability negotiation, alongside the WG and layered network diagnostics from 0.1.18. See [tool scope](android/docs/INSPECTOR.md) and [validation](android/docs/VALIDATION.md). A new module ZIP has not been released.
+
 ## Overview
 
 DaedNext-KernelSU integrates the native Rust [DaeNext](https://github.com/ksong008/DaeNext) transparent proxy core into a KernelSU module, with the [DaedNext](https://github.com/ksong008/DaedNext) dashboard and a separate module WebUI.

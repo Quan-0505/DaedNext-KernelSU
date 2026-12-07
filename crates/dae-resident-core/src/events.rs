@@ -10,6 +10,7 @@ use serde_json::Value;
 use serde_json::json;
 
 mod model;
+pub mod observation;
 mod writer;
 mod writer_metrics;
 
@@ -105,6 +106,7 @@ fn clear_resident_event_log_file_direct(path: &Path) -> io::Result<()> {
 }
 
 pub fn append_event(path: &Path, lock: &Mutex<()>, value: Value) {
+    observation::record(&value);
     let event = ResidentEvent::new(value);
     append_resident_event(path, lock, event);
 }
@@ -135,7 +137,7 @@ pub fn admit_event(metadata: ResidentEventMetadata) -> Option<ResidentEventAdmis
     let Some(decision) = event_log_decision_from_metadata(metadata) else {
         return Some(ResidentEventAdmission::Legacy);
     };
-    (decision.persist || metadata.lossless())
+    (decision.persist || metadata.lossless() || observation::interested(metadata.name()))
         .then_some(ResidentEventAdmission::Typed { metadata, decision })
 }
 
@@ -145,6 +147,7 @@ pub fn append_admitted_event(
     admission: ResidentEventAdmission,
     value: Value,
 ) {
+    observation::record(&value);
     let event = match admission {
         ResidentEventAdmission::Legacy => ResidentEvent::new(value),
         ResidentEventAdmission::Typed { metadata, decision } => {

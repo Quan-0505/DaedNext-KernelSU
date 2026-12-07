@@ -55,6 +55,111 @@ index fe5db534..930cd595 100644
  use self::local_control::*;
  mod api_routes;
  use self::api_routes::*;
+diff --git a/crates/dae-daemon/src/daed_product/api_routes.rs b/crates/dae-daemon/src/daed_product/api_routes.rs
+index 202eaf23..f40ca8f8 100644
+--- a/crates/dae-daemon/src/daed_product/api_routes.rs
++++ b/crates/dae-daemon/src/daed_product/api_routes.rs
+@@ -3,6 +3,7 @@ use super::*;
+ mod auth_user;
+ mod collections;
+ mod general;
++mod inspector;
+ mod resources;
+ mod router;
+ mod storage;
+diff --git a/crates/dae-daemon/src/daed_product/api_routes/inspector.rs b/crates/dae-daemon/src/daed_product/api_routes/inspector.rs
+new file mode 100644
+index 00000000..da7ca1f0
+--- /dev/null
++++ b/crates/dae-daemon/src/daed_product/api_routes/inspector.rs
+@@ -0,0 +1,59 @@
++use super::*;
++use dae_resident_dataplane::facade::{observation_snapshot, routing_preview};
++pub(super) fn route(app: &AppState, request: &HttpRequest, path: &str) -> Option<HttpResponse> {
++    if !path.starts_with("/inspector/") {
++        return None;
++    }
++    let result = (|| -> Result<Value, String> {
++        match (request.method.as_str(), path) {
++            ("GET", "/inspector/capabilities") => Ok(
++                json!({"schemaVersion":1,"resources":{"routingTrace":{"available":true,"scope":"saved-config-preview"},"connections":{"available":true,"mode":"active-tcp-and-recent-events","close":false},"dnsQuery":{"available":true,"requiresRuntime":true},"dnsEvents":{"available":true},"configValidation":{"available":true},"configHistory":{"available":true,"atomicVersionCheck":true},"nodeBatch":{"available":true}},"observation":{"retention":256,"leaseSeconds":20,"persistent":false}}),
++            ),
++            ("GET", "/inspector/connections") => {
++                let mut v = observation_snapshot(true, false);
++                let handle = app.runtime.inspector_handle();
++                v["runtimeRunning"] = json!(handle.is_some());
++                v["activeTcp"] = handle
++                    .map(|h| h.inspector_connections())
++                    .unwrap_or(json!({"items":[],"total":0}));
++                Ok(v)
++            }
++            ("GET", "/inspector/dns/events") => Ok(observation_snapshot(true, true)),
++            ("POST", "/inspector/routing/trace") => {
++                let input = json_body(request)?;
++                let preview =
++                    materialize_runtime(&app.state, None, true).map_err(|e| e.to_string())?;
++                let config = build_runtime_config_from_content(
++                    preview["content"].as_str().ok_or("missing config")?,
++                )
++                .map_err(|e| e.to_string())?;
++                routing_preview(
++                    &config,
++                    &input,
++                    vec![
++                        app.geodata_paths.read_directory(GeodataKind::Geoip),
++                        app.geodata_paths.read_directory(GeodataKind::Geosite),
++                    ],
++                )
++            }
++            ("POST", "/inspector/config/validate") => {
++                let body = json_body(request)?;
++                let text = body["content"].as_str().ok_or("content required")?;
++                if text.len() > 1024 * 1024 {
++                    return Err("configuration too large".into());
++                }
++                let error = build_runtime_config_from_content(text)
++                    .err()
++                    .map(|e| e.to_string());
++                let diagnostic=error.as_ref().map(|e|{let position=regex::Regex::new(r"line (\d+):(\d+)").unwrap().captures(e);json!({"message":e,"line":position.as_ref().and_then(|c|c[1].parse::<usize>().ok()),"column":position.as_ref().and_then(|c|c[2].parse::<usize>().ok()).map(|n|n+1)})});
++                Ok(json!({"valid":error.is_none(),"diagnostic":diagnostic,"applied":false}))
++            }
++            ("POST", "/inspector/dns/query") => inspector_dns_query(app, request),
++            _ => return Err("unsupported inspector operation".into()),
++        }
++    })();
++    Some(match result {
++        Ok(value) => HttpResponse::json(200, value),
++        Err(error) => HttpResponse::json(400, json!({"error":error})),
++    })
++}
+diff --git a/crates/dae-daemon/src/daed_product/api_routes/resources.rs b/crates/dae-daemon/src/daed_product/api_routes/resources.rs
+index 645f4a6d..57d61699 100644
+--- a/crates/dae-daemon/src/daed_product/api_routes/resources.rs
++++ b/crates/dae-daemon/src/daed_product/api_routes/resources.rs
+@@ -39,6 +39,9 @@ pub(super) fn api_section_resource(
+     let Some(id) = parts.first().and_then(|value| value.parse::<i64>().ok()) else {
+         return HttpResponse::json(400, json!({"error": "invalid resource id"}));
+     };
++    if parts.len() == 2 && parts[1] == "history" && request.method == "GET" {
++        return dae_product_control::section_history(&app.state, kind, id, request);
++    }
+     if parts.len() == 2 && parts[1] == "select" {
+         return match request.method.as_str() {
+             "POST" => select_section(&app.state, kind, id),
+diff --git a/crates/dae-daemon/src/daed_product/api_routes/router.rs b/crates/dae-daemon/src/daed_product/api_routes/router.rs
+index 70feaef6..e12ee9b0 100644
+--- a/crates/dae-daemon/src/daed_product/api_routes/router.rs
++++ b/crates/dae-daemon/src/daed_product/api_routes/router.rs
+@@ -53,6 +53,9 @@ pub(super) fn handle_api_request(
+         }
+         Err(err) => return HttpResponse::json(500, json!({"error": err.to_string()})),
+     };
++    if let Some(response) = super::inspector::route(app, request, api_path) {
++        return response;
++    }
+     match route {
+         ProductApiRoute::UserMe => HttpResponse::json(200, user_resource(&user)),
+         ProductApiRoute::PatchUser => api_patch_user(app, request, user),
 diff --git a/crates/dae-daemon/src/daed_product/cli_commands/dispatch.rs b/crates/dae-daemon/src/daed_product/cli_commands/dispatch.rs
 index 32eb3628..a0f1618e 100644
 --- a/crates/dae-daemon/src/daed_product/cli_commands/dispatch.rs
@@ -203,8 +308,78 @@ index 737e243b..86230d68 100644
          "contract": "local-control-readiness-v1",
      })
  }
+diff --git a/crates/dae-daemon/src/daed_product/runtime_api.rs b/crates/dae-daemon/src/daed_product/runtime_api.rs
+index a874a5b5..e70cda42 100644
+--- a/crates/dae-daemon/src/daed_product/runtime_api.rs
++++ b/crates/dae-daemon/src/daed_product/runtime_api.rs
+@@ -11,3 +11,6 @@ pub(super) use self::control::*;
+ pub(super) use self::events::*;
+ pub(super) use self::latency::*;
+ pub(super) use self::logs::*;
++
++mod inspector_dns;
++pub(super) use self::inspector_dns::inspector_dns_query;
+diff --git a/crates/dae-daemon/src/daed_product/runtime_api/inspector_dns.rs b/crates/dae-daemon/src/daed_product/runtime_api/inspector_dns.rs
+new file mode 100644
+index 00000000..2531834d
+--- /dev/null
++++ b/crates/dae-daemon/src/daed_product/runtime_api/inspector_dns.rs
+@@ -0,0 +1,53 @@
++use super::*;
++
++pub(in crate::daed_product) fn inspector_dns_query(
++    app: &AppState,
++    request: &HttpRequest,
++) -> Result<Value, String> {
++    let body = json_body(request)?;
++    let domain = body["domain"]
++        .as_str()
++        .ok_or("domain required")?
++        .trim_end_matches('.');
++    if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
++        return Err("use an ASCII or punycode domain".into());
++    }
++    let qt = match body["type"].as_str().unwrap_or("A") {
++        "A" => 1u16,
++        "AAAA" => 28,
++        "HTTPS" => 65,
++        "TXT" => 16,
++        _ => return Err("unsupported query type".into()),
++    };
++    let mut wire = vec![0x64, 0x6e, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
++    for label in domain.split('.') {
++        if label.is_empty()
++            || label.len() > 63
++            || !label
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
++        {
++            return Err("invalid DNS label".into());
++        }
++        wire.push(label.len() as u8);
++        wire.extend_from_slice(label.as_bytes());
++    }
++    wire.push(0);
++    wire.extend_from_slice(&qt.to_be_bytes());
++    wire.extend_from_slice(&[0, 1]);
++    let handle = app
++        .runtime
++        .inspector_handle()
++        .ok_or("runtime stopped: enable proxy on a permitted network first")?;
++    app.control_runtime
++        .execute(
++            ProductControlTaskKind::ProxyHttp,
++            Duration::from_secs(10),
++            move |_| async move {
++                tokio::time::timeout(Duration::from_secs(8), handle.inspector_dns(wire))
++                    .await
++                    .map_err(|_| "DNS query timed out".to_owned())?
++            },
++        )
++        .map_err(|e| e.to_string())?
++}
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager.rs b/crates/dae-daemon/src/daed_product/runtime_manager.rs
-index 28896c6f..60443fb6 100644
+index 28896c6f..9ed39aaa 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager.rs
 @@ -354,6 +354,9 @@ impl ProductRuntimeManager {
@@ -314,6 +489,20 @@ index 28896c6f..60443fb6 100644
              object.insert("pprof".to_owned(), self.pprof_runtime.status());
          }
          rendered
+@@ -1041,6 +1097,13 @@ impl ProductRuntimeManager {
+             .unwrap_or(u64::MAX)
+     }
+ 
++    pub(super) fn inspector_handle(&self) -> Option<Arc<ResidentProductionRuntimeReadHandle>> {
++        let inner = self.inner().lock().ok()?;
++        match inner.runtime.as_ref()? {
++            ProductRuntimeInstance::Resident(slot) => Some(slot.read_handle()),
++            _ => None,
++        }
++    }
+     pub(super) fn active_generation(&self) -> Option<String> {
+         self.inner()
+             .lock()
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
 index 03657f60..ce346331 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
@@ -557,16 +746,85 @@ index 6a755a05..835e41c0 100644
          &self,
      ) -> Result<PreparedProductRuntimeStop<'_>, String> {
 diff --git a/crates/dae-daemon/src/daed_product/tests.rs b/crates/dae-daemon/src/daed_product/tests.rs
-index bee9de52..ec2caeef 100644
+index bee9de52..2951cc3b 100644
 --- a/crates/dae-daemon/src/daed_product/tests.rs
 +++ b/crates/dae-daemon/src/daed_product/tests.rs
-@@ -51,3 +51,6 @@ mod subscription_fetch_failures;
+@@ -51,3 +51,9 @@ mod subscription_fetch_failures;
  mod subscription_source_races;
  #[cfg(test)]
  mod subscription_transactions;
 +
 +#[cfg(test)]
 +mod wifi_policy;
++
++#[cfg(test)]
++mod inspector;
+diff --git a/crates/dae-daemon/src/daed_product/tests/inspector.rs b/crates/dae-daemon/src/daed_product/tests/inspector.rs
+new file mode 100644
+index 00000000..8f8c297f
+--- /dev/null
++++ b/crates/dae-daemon/src/daed_product/tests/inspector.rs
+@@ -0,0 +1,60 @@
++use super::support::FreshProductState;
++use super::*;
++#[test]
++fn inspector_history_is_atomic_versioned_and_bounded() {
++    let fixture = FreshProductState::new("inspector-history");
++    fixture.seed_selected_resources();
++    let request = HttpRequest {
++        method: "PATCH".into(),
++        path: "/api/routings/1".into(),
++        query: HashMap::new(),
++        headers: HashMap::new(),
++        body: serde_json::to_vec(
++            &json!({"routing":"routing { fallback: block }","expectedVersion":1}),
++        )
++        .unwrap(),
++    };
++    let response =
++        dae_product_control::update_section(fixture.state(), &request, SectionKind::Routing, 1);
++    assert_eq!(response.status, 200);
++    let stale =
++        dae_product_control::update_section(fixture.state(), &request, SectionKind::Routing, 1);
++    assert_eq!(stale.status, 409);
++    let history =
++        dae_product_control::section_history(fixture.state(), SectionKind::Routing, 1, &request);
++    assert_eq!(history.status, 200);
++    let listed: Value = serde_json::from_slice(&history.body).unwrap();
++    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
++    assert_eq!(listed["items"][0]["content"], "");
++    let mut detail = request.clone();
++    detail.query.insert(
++        "revision".into(),
++        vec![listed["items"][0]["id"].to_string()],
++    );
++    let history =
++        dae_product_control::section_history(fixture.state(), SectionKind::Routing, 1, &detail);
++    let value: Value = serde_json::from_slice(&history.body).unwrap();
++    assert_eq!(value["items"][0]["content"], "routing { fallback: direct }");
++    let conn = fixture.connection();
++    assert_eq!(
++        conn.query_row("SELECT version FROM routings WHERE id=1", [], |r| r
++            .get::<_, i64>(0))
++            .unwrap(),
++        2
++    );
++    conn.execute("UPDATE routings SET selected=0 WHERE id=1", [])
++        .unwrap();
++    assert_eq!(
++        dae_product_control::delete_section(fixture.state(), SectionKind::Routing, 1).status,
++        200
++    );
++    assert_eq!(
++        conn.query_row(
++            "SELECT COUNT(*) FROM app_resource_history WHERE resource_id=1",
++            [],
++            |r| r.get::<_, i64>(0)
++        )
++        .unwrap(),
++        0
++    );
++}
 diff --git a/crates/dae-daemon/src/daed_product/tests/local_control.rs b/crates/dae-daemon/src/daed_product/tests/local_control.rs
 index 8ae0c6f0..fa02d7ab 100644
 --- a/crates/dae-daemon/src/daed_product/tests/local_control.rs
@@ -1287,6 +1545,38 @@ index de7c543d..4e179266 100644
 +    assert_eq!(routes[0].interface, "rmnet_data4");
 +    assert!(routes[0].gateway.is_unspecified());
 +}
+diff --git a/crates/dae-daemon/src/production_runtime_owner/resident/runtime_read_view.rs b/crates/dae-daemon/src/production_runtime_owner/resident/runtime_read_view.rs
+index 4e4b0500..4c4f30e1 100644
+--- a/crates/dae-daemon/src/production_runtime_owner/resident/runtime_read_view.rs
++++ b/crates/dae-daemon/src/production_runtime_owner/resident/runtime_read_view.rs
+@@ -45,6 +45,27 @@ impl ResidentProductionRuntimeReadHandle {
+         self.running.store(false, Ordering::Release);
+     }
+ 
++    pub(crate) fn inspector_connections(&self) -> Value {
++        if !self.running.load(Ordering::Acquire) {
++            return json!({"items":[],"total":0});
++        }
++        self.dataplane
++            .as_ref()
++            .map(|d| d.inspector_connections())
++            .unwrap_or(json!({"items":[],"total":0}))
++    }
++
++    pub(crate) async fn inspector_dns(&self, wire: Vec<u8>) -> Result<Value, String> {
++        if !self.running.load(Ordering::Acquire) {
++            return Err("runtime stopped".into());
++        }
++        self.dataplane
++            .as_ref()
++            .ok_or("dataplane unavailable")?
++            .inspector_dns(wire)
++            .await
++    }
++
+     pub(crate) fn product_state_summary(&self) -> Value {
+         let running = self.running.load(Ordering::Acquire);
+         let attach_backend = self
 diff --git a/crates/dae-daemon/src/production_runtime_owner/resident/start_entry.rs b/crates/dae-daemon/src/production_runtime_owner/resident/start_entry.rs
 index 9a748e1a..91ca3224 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/resident/start_entry.rs
@@ -2156,6 +2446,159 @@ index 4fe13016..383318c2 100644
          ));
      }
      Ok(())
+diff --git a/crates/dae-product-control/src/sections.rs b/crates/dae-product-control/src/sections.rs
+index 67da827a..1b959584 100644
+--- a/crates/dae-product-control/src/sections.rs
++++ b/crates/dae-product-control/src/sections.rs
+@@ -209,29 +209,72 @@ pub fn update_section(
+     } else {
+         None
+     };
+-    let conn = match open_state_connection(state) {
+-        Ok(conn) => conn,
+-        Err(err) => return HttpResponse::json(500, json!({"error": err.to_string()})),
+-    };
+-    if let Some(name) = body.get("name").and_then(Value::as_str) {
++    let outcome = (|| -> io::Result<bool> {
++        let mut conn = open_state_connection(state)?;
++        let tx = conn
++            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
++            .map_err(sqlite_io_error)?;
++        ensure_history(&tx)?;
+         let sql = format!(
+-            "UPDATE {} SET name = ?1, version = version + 1 WHERE id = ?2",
++            "SELECT name, {}, version FROM {} WHERE id=?1",
++            kind.value_column(),
+             kind.table()
+         );
+-        if let Err(err) = conn.execute(&sql, params![name, id]) {
+-            return HttpResponse::json(400, json!({"error": err.to_string()}));
++        let old: Option<(String, String, i64)> = tx
++            .query_row(&sql, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
++            .optional()
++            .map_err(sqlite_io_error)?;
++        let Some((name, raw, version)) = old else {
++            return Err(io::Error::new(
++                io::ErrorKind::NotFound,
++                "resource not found",
++            ));
++        };
++        if let Some(expected) = body.get("expectedVersion").and_then(Value::as_i64) {
++            if expected != version {
++                return Ok(false);
++            }
+         }
+-    }
+-    if let Some(value) = requested_value {
++        let new_name = body.get("name").and_then(Value::as_str).unwrap_or(&name);
++        let new_raw = requested_value.as_deref().unwrap_or(&raw);
++        if new_name == name && new_raw == raw {
++            return Ok(true);
++        }
++        if raw.len() > 1024 * 1024 || new_raw.len() > 1024 * 1024 {
++            return Err(io::Error::other("resource exceeds 1 MiB history limit"));
++        }
++        tx.execute("INSERT INTO app_resource_history(kind,resource_id,name,content,version) VALUES(?1,?2,?3,?4,?5)",params![kind.prefix(),id,name,raw,version]).map_err(sqlite_io_error)?;
+         let sql = format!(
+-            "UPDATE {} SET {} = ?1, version = version + 1 WHERE id = ?2",
++            "UPDATE {} SET name=?1, {}=?2, version=version+1 WHERE id=?3",
+             kind.table(),
+             kind.value_column()
+         );
+-        if let Err(err) = conn.execute(&sql, params![value, id]) {
+-            return HttpResponse::json(400, json!({"error": err.to_string()}));
++        tx.execute(&sql, params![new_name, new_raw, id])
++            .map_err(sqlite_io_error)?;
++        tx.execute("DELETE FROM app_resource_history WHERE id NOT IN (SELECT id FROM app_resource_history ORDER BY id DESC LIMIT 100)",[]).map_err(sqlite_io_error)?;
++        tx.commit().map_err(sqlite_io_error)?;
++        Ok(true)
++    })();
++    match outcome {
++        Ok(true) => {}
++        Ok(false) => {
++            return HttpResponse::json(
++                409,
++                json!({"error":"resource changed; refresh before saving"}),
++            );
++        }
++        Err(e) => {
++            return HttpResponse::json(
++                if e.kind() == io::ErrorKind::NotFound {
++                    404
++                } else {
++                    400
++                },
++                json!({"error":e.to_string()}),
++            );
+         }
+     }
++
+     get_section(state, kind, id)
+ }
+ 
+@@ -256,10 +299,22 @@ pub fn delete_section(state: &Path, kind: SectionKind, id: i64) -> HttpResponse
+         Ok(false) => {}
+         Err(err) => return HttpResponse::json(400, json!({"error": err.to_string()})),
+     }
+-    let sql = format!("DELETE FROM {} WHERE id = ?1", kind.table());
+-    match conn.execute(&sql, params![id]) {
+-        Ok(removed) => HttpResponse::json(200, json!({"removed": removed})),
+-        Err(err) => HttpResponse::json(400, json!({"error": err.to_string()})),
++    let result = (|| -> io::Result<usize> {
++        let tx = conn.unchecked_transaction().map_err(sqlite_io_error)?;
++        ensure_history(&tx)?;
++        let sql = format!("DELETE FROM {} WHERE id=?1", kind.table());
++        let removed = tx.execute(&sql, params![id]).map_err(sqlite_io_error)?;
++        tx.execute(
++            "DELETE FROM app_resource_history WHERE kind=?1 AND resource_id=?2",
++            params![kind.prefix(), id],
++        )
++        .map_err(sqlite_io_error)?;
++        tx.commit().map_err(sqlite_io_error)?;
++        Ok(removed)
++    })();
++    match result {
++        Ok(removed) => HttpResponse::json(200, json!({"removed":removed})),
++        Err(err) => HttpResponse::json(400, json!({"error":err.to_string()})),
+     }
+ }
+ 
+@@ -331,3 +386,35 @@ pub fn section_resource(
+         }
+     }
+ }
++
++fn ensure_history(conn: &rusqlite::Connection) -> io::Result<()> {
++    conn.execute_batch("CREATE TABLE IF NOT EXISTS app_resource_history(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,resource_id INTEGER NOT NULL,name TEXT NOT NULL,content TEXT NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);").map_err(sqlite_io_error)
++}
++pub fn section_history(
++    state: &Path,
++    kind: SectionKind,
++    id: i64,
++    request: &HttpRequest,
++) -> HttpResponse {
++    let result = (|| -> io::Result<Value> {
++        let conn = open_state_connection(state)?;
++        ensure_history(&conn)?;
++        let revision = request
++            .query
++            .get("revision")
++            .and_then(|v| v.first())
++            .and_then(|v| v.parse::<i64>().ok())
++            .unwrap_or(-1);
++        let mut stmt=conn.prepare("SELECT id,name,CASE WHEN ?3=-1 THEN '' ELSE content END,version,created_at FROM app_resource_history WHERE kind=?1 AND resource_id=?2 AND (?3=-1 OR id=?3) ORDER BY id DESC LIMIT 30").map_err(sqlite_io_error)?;
++        let rows=stmt.query_map(params![kind.prefix(),id,revision],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"content":r.get::<_,String>(2)?,"version":r.get::<_,i64>(3)?,"createdAt":r.get::<_,String>(4)?}))).map_err(sqlite_io_error)?;
++        let mut items = Vec::new();
++        for row in rows {
++            items.push(row.map_err(sqlite_io_error)?)
++        }
++        Ok(json!({"items":items,"limit":100,"automaticApply":false}))
++    })();
++    match result {
++        Ok(v) => HttpResponse::json(200, v),
++        Err(e) => HttpResponse::json(500, json!({"error":e.to_string()})),
++    }
++}
 diff --git a/crates/dae-product-geodata/src/helper.rs b/crates/dae-product-geodata/src/helper.rs
 index 260bd1a4..a2044a0d 100644
 --- a/crates/dae-product-geodata/src/helper.rs
@@ -2172,6 +2615,26 @@ index 260bd1a4..a2044a0d 100644
  
  #[derive(Clone, Debug, Eq, PartialEq)]
  pub struct GeodataPreparedDownload {
+diff --git a/crates/dae-product-http/src/route_audit.rs b/crates/dae-product-http/src/route_audit.rs
+index e6406d02..8c4f9f6b 100644
+--- a/crates/dae-product-http/src/route_audit.rs
++++ b/crates/dae-product-http/src/route_audit.rs
+@@ -61,6 +61,15 @@ pub fn webui_route_audit_report() -> Value {
+ 
+ pub fn webui_route_patterns() -> Vec<(&'static str, &'static str)> {
+     vec![
++        ("GET", "/api/inspector/capabilities"),
++        ("GET", "/api/inspector/connections"),
++        ("GET", "/api/inspector/dns/events"),
++        ("POST", "/api/inspector/dns/query"),
++        ("POST", "/api/inspector/routing/trace"),
++        ("POST", "/api/inspector/config/validate"),
++        ("GET", "/api/configs/{id}/history"),
++        ("GET", "/api/dns/{id}/history"),
++        ("GET", "/api/routings/{id}/history"),
+         ("GET", "/api/health"),
+         ("GET", "/api/auth/status"),
+         ("POST", "/api/auth/users"),
 diff --git a/crates/dae-product-persistence/src/state/schema.rs b/crates/dae-product-persistence/src/state/schema.rs
 index 7f8f5651..6b76e945 100644
 --- a/crates/dae-product-persistence/src/state/schema.rs
@@ -2225,6 +2688,480 @@ index 5ad160e5..544bd8c7 100644
  const SUBSCRIPTION_HELPER_STAGING_DIR: &str = "subscription-helper";
  const SUBSCRIPTION_PREPARE_HELPER_SO_MARK_ENV: &str = "DAED_CONTROL_HELPER_SO_MARK";
  
+diff --git a/crates/dae-resident-core/src/events.rs b/crates/dae-resident-core/src/events.rs
+index c9099f9a..092a8159 100644
+--- a/crates/dae-resident-core/src/events.rs
++++ b/crates/dae-resident-core/src/events.rs
+@@ -10,6 +10,7 @@ use serde_json::Value;
+ use serde_json::json;
+ 
+ mod model;
++pub mod observation;
+ mod writer;
+ mod writer_metrics;
+ 
+@@ -105,6 +106,7 @@ fn clear_resident_event_log_file_direct(path: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn append_event(path: &Path, lock: &Mutex<()>, value: Value) {
++    observation::record(&value);
+     let event = ResidentEvent::new(value);
+     append_resident_event(path, lock, event);
+ }
+@@ -135,7 +137,7 @@ pub fn admit_event(metadata: ResidentEventMetadata) -> Option<ResidentEventAdmis
+     let Some(decision) = event_log_decision_from_metadata(metadata) else {
+         return Some(ResidentEventAdmission::Legacy);
+     };
+-    (decision.persist || metadata.lossless())
++    (decision.persist || metadata.lossless() || observation::interested(metadata.name()))
+         .then_some(ResidentEventAdmission::Typed { metadata, decision })
+ }
+ 
+@@ -145,6 +147,7 @@ pub fn append_admitted_event(
+     admission: ResidentEventAdmission,
+     value: Value,
+ ) {
++    observation::record(&value);
+     let event = match admission {
+         ResidentEventAdmission::Legacy => ResidentEvent::new(value),
+         ResidentEventAdmission::Typed { metadata, decision } => {
+diff --git a/crates/dae-resident-core/src/events/observation.rs b/crates/dae-resident-core/src/events/observation.rs
+new file mode 100644
+index 00000000..9f7d06a7
+--- /dev/null
++++ b/crates/dae-resident-core/src/events/observation.rs
+@@ -0,0 +1,115 @@
++//! Opt-in memory-only observations; never change the persistent logging policy.
++use serde_json::{Value, json};
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++static UNTIL: AtomicU64 = AtomicU64::new(0);
++static SEQUENCE: AtomicU64 = AtomicU64::new(0);
++static RING: OnceLock<Mutex<VecDeque<Value>>> = OnceLock::new();
++fn now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_secs()
++}
++pub fn interested(name: &str) -> bool {
++    UNTIL.load(Ordering::Relaxed) > now()
++        && matches!(
++            name,
++            "tcp_route_chosen"
++                | "tcp_connection_finished"
++                | "tcp_connection_failed"
++                | "tcp_connection_blocked"
++                | "udp_route_chosen"
++                | "udp_session_started"
++                | "udp_session_stopped"
++                | "dns_query_completed"
++        )
++}
++pub fn record(value: &Value) {
++    let name = value["event"].as_str().unwrap_or("");
++    if !interested(name) {
++        return;
++    }
++    let mut out = serde_json::Map::new();
++    // No arbitrary backend messages, credentials, node links or payloads.
++    for key in [
++        "event",
++        "peer",
++        "original_dst",
++        "sniffed_domain",
++        "outbound_kind",
++        "outbound",
++        "policy",
++        "dialer",
++        "final_mark",
++        "qname",
++        "qtype",
++        "cache",
++        "request_routing",
++        "response_routing",
++        "upstream",
++        "rcode",
++        "total_ms",
++        "bytes_client_to_proxy",
++        "bytes_proxy_to_client",
++        "network",
++    ] {
++        if let Some(v) = value.get(key) {
++            if v.is_number() || v.is_boolean() {
++                out.insert(key.into(), v.clone());
++            } else if let Some(t) = v.as_str() {
++                out.insert(key.into(), json!(t.chars().take(256).collect::<String>()));
++            }
++        }
++    }
++    out.insert(
++        "id".into(),
++        json!(SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1),
++    );
++    out.insert("observedAt".into(), json!(now()));
++    let mut ring = RING
++        .get_or_init(|| Mutex::new(VecDeque::new()))
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    ring.push_back(Value::Object(out));
++    while ring.len() > 256 {
++        ring.pop_front();
++    }
++}
++pub fn snapshot(lease: bool, dns: bool) -> Value {
++    if lease {
++        UNTIL.store(now() + 20, Ordering::Relaxed);
++    }
++    let ring = RING
++        .get_or_init(|| Mutex::new(VecDeque::new()))
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let items: Vec<_> = ring
++        .iter()
++        .rev()
++        .filter(|v| (v["event"] == "dns_query_completed") == dns)
++        .take(128)
++        .cloned()
++        .collect();
++    json!({"items":items,"mode":"recent-events","capacity":256,"leaseSeconds":20,"enabled":UNTIL.load(Ordering::Relaxed)>now(),"observedAt":now(),"complete":false})
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn opt_in_bounded_allowlist() {
++        let _guard = crate::events::tests::event_test_guard();
++        snapshot(true, false);
++        for _ in 0..300 {
++            record(
++                &json!({"event":"tcp_route_chosen","password":"hidden","original_dst":"1.1.1.1:443"}),
++            );
++        }
++        let s = snapshot(false, false);
++        assert!(s["items"].as_array().unwrap().len() <= 128);
++        assert!(s["items"][0].get("password").is_none());
++        UNTIL.store(0, Ordering::Relaxed);
++        assert!(!interested("tcp_route_chosen"));
++    }
++}
+diff --git a/crates/dae-resident-dataplane/src/facade.rs b/crates/dae-resident-dataplane/src/facade.rs
+index b2ee367f..ea85de13 100644
+--- a/crates/dae-resident-dataplane/src/facade.rs
++++ b/crates/dae-resident-dataplane/src/facade.rs
+@@ -60,3 +60,6 @@ pub use super::host_routing_plan::{
+     ResidentDomainSet, build_resident_userspace_routing_matcher, build_routing_plan,
+     build_routing_plan_with_asset_dirs,
+ };
++
++pub use super::inspector::routing_preview;
++pub use dae_resident_core::events::observation::snapshot as observation_snapshot;
+diff --git a/crates/dae-resident-dataplane/src/host_routing_plan/build.rs b/crates/dae-resident-dataplane/src/host_routing_plan/build.rs
+index 99c3b255..4c6f440c 100644
+--- a/crates/dae-resident-dataplane/src/host_routing_plan/build.rs
++++ b/crates/dae-resident-dataplane/src/host_routing_plan/build.rs
+@@ -22,21 +22,29 @@ pub fn build_routing_plan_with_geodata_resolver(
+     let rules = optimize_routing_rules(&config.routing.rules, resolver, &mut geodata_report)?;
+     let mut plan = ResidentRoutingPlan {
+         matches: Vec::new(),
++        rule_sources: Vec::new(),
+         lpm_sets: Vec::new(),
+         domain_sets: Vec::new(),
+         geodata_report,
+         skipped_rules: Vec::new(),
+     };
+     for (index, rule) in rules.iter().enumerate() {
++        let before = plan.matches.len();
+         if let Err(err) = compile_rule(&mut plan, &groups, resolver, rule) {
+             return Err(format!(
+                 "resident routing rule {index} failed after generic optimization: {err}; rule={}",
+                 rule.to_config_string(false, false, true)
+             ));
+         }
++        plan.rule_sources.extend(std::iter::repeat_n(
++            rule.to_config_string(false, false, true),
++            plan.matches.len() - before,
++        ));
+     }
+     let fallback = dynamic_to_single_function(&config.routing.fallback)?;
+     let fallback = parse_outbound(&fallback, &groups)?;
++    plan.rule_sources
++        .push(format!("fallback: {}", fallback.name));
+     plan.matches.push(match_set(
+         [0; 16],
+         false,
+diff --git a/crates/dae-resident-dataplane/src/host_routing_plan/types.rs b/crates/dae-resident-dataplane/src/host_routing_plan/types.rs
+index 6ff443db..234a9dfb 100644
+--- a/crates/dae-resident-dataplane/src/host_routing_plan/types.rs
++++ b/crates/dae-resident-dataplane/src/host_routing_plan/types.rs
+@@ -6,6 +6,7 @@ use super::super::geodata::{GeodataResolutionReport, SharedResidentIpPrefixSet};
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct ResidentRoutingPlan {
+     pub matches: Vec<MatchSetBytes>,
++    pub rule_sources: Vec<String>,
+     pub lpm_sets: Vec<SharedResidentIpPrefixSet>,
+     pub domain_sets: Vec<ResidentDomainSet>,
+     pub geodata_report: GeodataResolutionReport,
+diff --git a/crates/dae-resident-dataplane/src/inspector.rs b/crates/dae-resident-dataplane/src/inspector.rs
+new file mode 100644
+index 00000000..11770089
+--- /dev/null
++++ b/crates/dae-resident-dataplane/src/inspector.rs
+@@ -0,0 +1,66 @@
++use crate::host_routing_plan::{
++    build_resident_userspace_routing_matcher_with_geodata, build_routing_plan_with_geodata_resolver,
++};
++use serde_json::{Value, json};
++use std::path::PathBuf;
++pub fn routing_preview(
++    config: &dae_config::Config,
++    input: &Value,
++    dirs: Vec<PathBuf>,
++) -> Result<Value, String> {
++    let ip: std::net::IpAddr = input["ip"]
++        .as_str()
++        .unwrap_or("")
++        .parse()
++        .map_err(|_| "A destination IP is required; use DNS lookup first")?;
++    let port = input["port"]
++        .as_u64()
++        .filter(|n| *n > 0 && *n <= 65535)
++        .ok_or("port must be 1..65535")? as u16;
++    let domain = input["domain"].as_str().unwrap_or("");
++    if domain.len() > 253 {
++        return Err("domain too long".into());
++    }
++    let mut query = match input["network"].as_str().unwrap_or("tcp") {
++        "tcp" => dae_routing::Query::tcp(ip, port, domain),
++        "udp" => dae_routing::Query::udp(ip, port, domain),
++        _ => return Err("network must be tcp or udp".into()),
++    };
++    if let Some(source) = input["sourceIp"].as_str().filter(|s| !s.is_empty()) {
++        query.source = Some(source.parse().map_err(|_| "invalid source IP")?);
++    }
++    if let Some(port) = input["sourcePort"].as_u64() {
++        query.source_port = Some(u16::try_from(port).map_err(|_| "invalid source port")?);
++    }
++    if let Some(dscp) = input["dscp"].as_u64() {
++        if dscp > 63 {
++            return Err("invalid DSCP".into());
++        }
++        query.dscp = Some(dscp as u8);
++    }
++    query.process_name = input["process"]
++        .as_str()
++        .filter(|s| !s.is_empty())
++        .map(str::to_owned);
++    let geodata = crate::geodata::GeodataResolver::new(dirs);
++    let plan = build_routing_plan_with_geodata_resolver(config, &geodata)?;
++    let matcher = build_resident_userspace_routing_matcher_with_geodata(config, &geodata)?;
++    let (index, outcome) = matcher.trace_query(&query).map_err(|e| e.to_string())?;
++    let id = outcome.outbound.value();
++    let outbound = if outcome.outbound == dae_core_types::OutboundIndex::DIRECT {
++        "direct".to_owned()
++    } else if outcome.outbound == dae_core_types::OutboundIndex::BLOCK {
++        "block".to_owned()
++    } else {
++        config
++            .group
++            .get(
++                id.saturating_sub(dae_core_types::OutboundIndex::USER_DEFINED_MIN.value()) as usize,
++            )
++            .map(|g| g.name.clone())
++            .ok_or("unknown outbound")?
++    };
++    Ok(
++        json!({"scope":"saved-config-preview","compiledIndex":index,"rule":plan.rule_sources.get(index),"outbound":outbound,"mark":outcome.mark,"must":outcome.must,"network":input["network"],"ip":ip.to_string(),"domain":domain,"port":port,"liveConnection":false}),
++    )
++}
+diff --git a/crates/dae-resident-dataplane/src/lib.rs b/crates/dae-resident-dataplane/src/lib.rs
+index 287b9635..29289ff5 100644
+--- a/crates/dae-resident-dataplane/src/lib.rs
++++ b/crates/dae-resident-dataplane/src/lib.rs
+@@ -43,6 +43,7 @@ mod execution;
+ pub mod facade;
+ pub(crate) mod geodata;
+ pub(crate) mod host_routing_plan;
++mod inspector;
+ #[cfg(feature = "benchmark-support")]
+ mod memory_bench;
+ #[cfg(feature = "benchmark-support")]
+diff --git a/crates/dae-resident-dataplane/src/runtime/read_view.rs b/crates/dae-resident-dataplane/src/runtime/read_view.rs
+index dd2cfd98..717d8695 100644
+--- a/crates/dae-resident-dataplane/src/runtime/read_view.rs
++++ b/crates/dae-resident-dataplane/src/runtime/read_view.rs
+@@ -110,6 +110,30 @@ impl ResidentDataplaneReadHandle {
+         }
+     }
+ 
++    pub fn inspector_connections(&self) -> Value {
++        self.owner.tcp_flows.observations()
++    }
++
++    pub async fn inspector_dns(&self, wire: Vec<u8>) -> Result<Value, String> {
++        let generation = self.coordinator.load();
++        let answer = crate::dns::handle_resident_dns_local_trace_async(
++            &generation.dns,
++            "223.5.5.5:53".parse().unwrap(),
++            &wire,
++        )
++        .await?;
++        let view = dae_dns::DnsPacketView::parse(&answer.response).map_err(|e| e.to_string())?;
++        let mut records = Vec::new();
++        for record in view.answers().take(64) {
++            let record = record.map_err(|e| e.to_string())?;
++            records.push(json!({"name":record.name().to_canonical_string().map_err(|e|e.to_string())?,"type":record.qtype(),"ttl":record.ttl(),"value":record.ip().map(|ip|ip.to_string()).or_else(||record.cname_target().and_then(|n|n.to_canonical_string().ok()))}));
++        }
++        let t = answer.trace;
++        Ok(
++            json!({"scope":"active-runtime","originalDestination":"223.5.5.5:53","qname":t.qname,"qtype":t.qtype,"cache":t.cache,"requestRouting":t.request_routing,"responseRouting":t.response_routing,"upstream":t.upstream,"rcode":t.rcode,"elapsedMs":t.total_ms,"answers":records}),
++        )
++    }
++
+     pub fn metrics_snapshot(&self) -> Value {
+         let mut metrics = self.owner.metrics_snapshot();
+         metrics["generationDrain"] = self.generation_drain.snapshot();
+diff --git a/crates/dae-resident-dataplane/src/tcp/accept_loop.rs b/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
+index 96eaf0a1..23798064 100644
+--- a/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
++++ b/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
+@@ -233,6 +233,7 @@ fn spawn_async_tcp_flow(
+     lease: super::flow_registry::ResidentTcpFlowLease,
+ ) {
+     let peer = resident_tcp_accepted_endpoint(peer);
++    lease.endpoints(peer, stream.local_addr().ok());
+     let router = Arc::clone(&generation.tcp_router);
+     let metrics = Arc::clone(&generation.metrics);
+     let flow_stop = lease.stop_handle();
+diff --git a/crates/dae-resident-dataplane/src/tcp/flow_registry.rs b/crates/dae-resident-dataplane/src/tcp/flow_registry.rs
+index 29f4ba91..48247431 100644
+--- a/crates/dae-resident-dataplane/src/tcp/flow_registry.rs
++++ b/crates/dae-resident-dataplane/src/tcp/flow_registry.rs
+@@ -18,6 +18,8 @@ struct Registry {
+ struct Record {
+     generation: u64,
+     kind: &'static str,
++    peer: Option<SocketAddr>,
++    destination: Option<SocketAddr>,
+     stop: SharedResidentStopSignal,
+ }
+ 
+@@ -57,6 +59,8 @@ impl ResidentTcpFlowRegistry {
+             Record {
+                 generation,
+                 kind,
++                peer: None,
++                destination: None,
+                 stop: Arc::clone(&stop),
+             },
+         );
+@@ -86,6 +90,11 @@ impl ResidentTcpFlowRegistry {
+         }
+     }
+ 
++    pub(crate) fn observations(&self) -> serde_json::Value {
++        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        let items:Vec<_>=state.flows.iter().rev().take(128).map(|(id,flow)|json!({"id":id,"generation":flow.generation,"kind":flow.kind,"peer":flow.peer.map(|p|p.to_string()),"destination":flow.destination.map(|p|p.to_string()),"active":true})).collect();
++        json!({"items":items,"total":state.flows.len(),"truncated":state.flows.len()>128})
++    }
+     pub(crate) fn snapshot(&self) -> serde_json::Value {
+         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+         let mut generations = BTreeMap::<u64, usize>::new();
+@@ -101,6 +110,19 @@ impl ResidentTcpFlowRegistry {
+ }
+ 
+ impl ResidentTcpFlowLease {
++    pub(crate) fn endpoints(&self, peer: SocketAddr, destination: Option<SocketAddr>) {
++        let mut state = self
++            .inner
++            .registry
++            .state
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if let Some(record) = state.flows.get_mut(&self.inner.id) {
++            record.peer = Some(peer);
++            record.destination = destination;
++        }
++    }
++
+     pub(crate) fn stop_handle(&self) -> SharedResidentStopSignal {
+         Arc::clone(&self.inner.stop)
+     }
+diff --git a/crates/dae-resident-dataplane/src/tcp/flow_registry_tests.rs b/crates/dae-resident-dataplane/src/tcp/flow_registry_tests.rs
+index 6bed4442..18f4eca5 100644
+--- a/crates/dae-resident-dataplane/src/tcp/flow_registry_tests.rs
++++ b/crates/dae-resident-dataplane/src/tcp/flow_registry_tests.rs
+@@ -12,6 +12,14 @@ async fn tcp_flow_handoff_keeps_stop_and_budget_until_actual_owner_finishes() {
+             Some(admission.admitted(admission.acquire().await.unwrap())),
+         )
+         .unwrap();
++    lease.endpoints(
++        "127.0.0.1:4567".parse().unwrap(),
++        Some("1.1.1.1:443".parse().unwrap()),
++    );
++    assert_eq!(
++        registry.observations()["items"][0]["destination"],
++        "1.1.1.1:443"
++    );
+     let true_owner = lease.clone();
+     let stop = lease.stop_handle();
+     drop(lease);
+@@ -23,6 +31,12 @@ async fn tcp_flow_handoff_keeps_stop_and_budget_until_actual_owner_finishes() {
+     assert!(registry.register(2, "tcp", None).is_err());
+     drop(true_owner);
+     assert_eq!(registry.snapshot()["active"], 0);
++    assert!(
++        registry.observations()["items"]
++            .as_array()
++            .unwrap()
++            .is_empty()
++    );
+     assert_eq!(registry.snapshot()["releasedTotal"], 1);
+     assert_eq!(admission.snapshot()["used"], 0);
+ }
+diff --git a/crates/dae-resident-dns/src/runtime/mod.rs b/crates/dae-resident-dns/src/runtime/mod.rs
+index d4d310b2..a3500fd4 100644
+--- a/crates/dae-resident-dns/src/runtime/mod.rs
++++ b/crates/dae-resident-dns/src/runtime/mod.rs
+@@ -786,6 +786,10 @@ pub async fn handle_resident_dns_local_trace_async(
+     .await;
+     result.map(|mut result| {
+         result.trace.transport_attempts = transport_attempts;
++        if dae_resident_core::events::observation::interested("dns_query_completed"){
++            let t=&result.trace;
++            dae_resident_core::events::observation::record(&serde_json::json!({"event":"dns_query_completed","qname":t.qname,"qtype":t.qtype,"cache":t.cache,"request_routing":t.request_routing,"response_routing":t.response_routing,"upstream":t.upstream,"rcode":t.rcode,"total_ms":t.total_ms}));
++        }
+         result
+     })
+ }
+@@ -810,14 +814,24 @@ async fn handle_resident_dns_request_async(
+     if request.question_count() == 0 {
+         return Err("DNS request has no question".to_owned());
+     }
+-    handle_resident_dns_request_without_preference(
++    let observed = dae_resident_core::events::observation::interested("dns_query_completed");
++    let started = std::time::Instant::now();
++    let response = handle_resident_dns_request_without_preference(
+         plan,
+         original_dst,
+         payload,
+         &request,
+         asis_transport,
+     )
+-    .await
++    .await;
++    if observed {
++        if let Some(question) = request.questions().next() {
++            dae_resident_core::events::observation::record(
++                &serde_json::json!({"event":"dns_query_completed","qname":question.qname_to_canonical_string().unwrap_or_default(),"qtype":question.qtype(),"original_dst":original_dst.to_string(),"rcode":response.as_ref().ok().and_then(|r|dns_response_rcode(r)),"total_ms":started.elapsed().as_millis() as u64}),
++            );
++        }
++    }
++    response
+ }
+ 
+ async fn handle_resident_dns_request_without_preference(
 diff --git a/crates/dae-resident-model/src/model.rs b/crates/dae-resident-model/src/model.rs
 index 9a19152c..dbba3c5b 100644
 --- a/crates/dae-resident-model/src/model.rs
@@ -2287,3 +3224,65 @@ index 9a19152c..dbba3c5b 100644
      }
  }
  
+diff --git a/crates/dae-routing/src/userspace/matcher.rs b/crates/dae-routing/src/userspace/matcher.rs
+index 602182ab..5533cfcf 100644
+--- a/crates/dae-routing/src/userspace/matcher.rs
++++ b/crates/dae-routing/src/userspace/matcher.rs
+@@ -175,11 +175,25 @@ impl RoutingMatcher {
+         Ok(domain_bitmap)
+     }
+ 
++    /// Returns the compiled match-set index; it is not a source line number.
++    pub fn trace_query(&self, query: &Query) -> Result<(usize, MatchOutcome), RoutingError> {
++        let mut bitmap = vec![0; self.domain_bitmap_words()];
++        let domain_bitmap = self.prepare_domain_bitmap(query, &mut bitmap)?;
++        self.trace_query_prepared(query, domain_bitmap)
++    }
+     pub(super) fn match_query_detail_with_prepared_domain_bitmap(
+         &self,
+         query: &Query,
+         domain_bitmap: &[u32],
+     ) -> Result<MatchOutcome, RoutingError> {
++        self.trace_query_prepared(query, domain_bitmap)
++            .map(|(_, outcome)| outcome)
++    }
++    fn trace_query_prepared(
++        &self,
++        query: &Query,
++        domain_bitmap: &[u32],
++    ) -> Result<(usize, MatchOutcome), RoutingError> {
+         let mut good_subrule = false;
+         let mut bad_rule = false;
+         let mut must_rules_hit = false;
+@@ -207,11 +221,14 @@ impl RoutingMatcher {
+                         must_rules_hit = true;
+                         continue;
+                     }
+-                    return Ok(MatchOutcome {
+-                        outbound,
+-                        mark: match_set.mark,
+-                        must: match_set.must || must_rules_hit,
+-                    });
++                    return Ok((
++                        index,
++                        MatchOutcome {
++                            outbound,
++                            mark: match_set.mark,
++                            must: match_set.must || must_rules_hit,
++                        },
++                    ));
+                 }
+                 bad_rule = false;
+             }
+diff --git a/crates/dae-routing/src/userspace/tests.rs b/crates/dae-routing/src/userspace/tests.rs
+index a4d9c0e0..c161cc3a 100644
+--- a/crates/dae-routing/src/userspace/tests.rs
++++ b/crates/dae-routing/src/userspace/tests.rs
+@@ -17,6 +17,7 @@ mod userspace_matcher_tests {
+                     ..Query::default()
+                 };
+                 let outbound = matcher.match_query(&parsed).unwrap();
++                assert_eq!(matcher.trace_query(&parsed).unwrap().1.outbound, outbound);
+ 
+                 assert_eq!(outbound.to_string(), query["want"].as_str().unwrap());
+             }

@@ -54,3 +54,6 @@ mod subscription_transactions;
 
 #[cfg(test)]
 mod wifi_policy;
+
+#[cfg(test)]
+mod inspector;

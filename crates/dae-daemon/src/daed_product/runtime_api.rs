@@ -11,3 +11,6 @@ pub(super) use self::control::*;
 pub(super) use self::events::*;
 pub(super) use self::latency::*;
 pub(super) use self::logs::*;
+
+mod inspector_dns;
+pub(super) use self::inspector_dns::inspector_dns_query;

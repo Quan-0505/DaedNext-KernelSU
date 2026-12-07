@@ -233,6 +233,7 @@ fn spawn_async_tcp_flow(
     lease: super::flow_registry::ResidentTcpFlowLease,
 ) {
     let peer = resident_tcp_accepted_endpoint(peer);
+    lease.endpoints(peer, stream.local_addr().ok());
     let router = Arc::clone(&generation.tcp_router);
     let metrics = Arc::clone(&generation.metrics);
     let flow_stop = lease.stop_handle();

@@ -16,7 +16,7 @@ final class ModuleClient {
     private static final ExecutorService READERS = Executors.newCachedThreadPool();
 
     String command(String action) throws Exception {
-        if (!COMMANDS.contains(action) && !action.matches("wifi-policy set [A-Za-z0-9+/=]{1,24000}"))
+        if (!COMMANDS.contains(action) && !action.matches("wifi-policy set [A-Za-z0-9+/=]{1,24000}") && !action.matches("network-snapshot [0-9]{5,10}"))
             throw new IOException(L10n.tr("不支持的模块操作"));
         Process process;
         try { process = new ProcessBuilder("su", "-c", CTL + " " + action).start(); }
@@ -39,6 +39,8 @@ final class ModuleClient {
             }
             return stdout;
         } finally {
+            if (process.isAlive()) process.destroyForcibly();
+            out.cancel(true); err.cancel(true);
             process.getInputStream().close(); process.getErrorStream().close(); process.getOutputStream().close();
         }
     }

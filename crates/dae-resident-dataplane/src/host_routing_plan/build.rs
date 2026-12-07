@@ -22,21 +22,29 @@ pub fn build_routing_plan_with_geodata_resolver(
     let rules = optimize_routing_rules(&config.routing.rules, resolver, &mut geodata_report)?;
     let mut plan = ResidentRoutingPlan {
         matches: Vec::new(),
+        rule_sources: Vec::new(),
         lpm_sets: Vec::new(),
         domain_sets: Vec::new(),
         geodata_report,
         skipped_rules: Vec::new(),
     };
     for (index, rule) in rules.iter().enumerate() {
+        let before = plan.matches.len();
         if let Err(err) = compile_rule(&mut plan, &groups, resolver, rule) {
             return Err(format!(
                 "resident routing rule {index} failed after generic optimization: {err}; rule={}",
                 rule.to_config_string(false, false, true)
             ));
         }
+        plan.rule_sources.extend(std::iter::repeat_n(
+            rule.to_config_string(false, false, true),
+            plan.matches.len() - before,
+        ));
     }
     let fallback = dynamic_to_single_function(&config.routing.fallback)?;
     let fallback = parse_outbound(&fallback, &groups)?;
+    plan.rule_sources
+        .push(format!("fallback: {}", fallback.name));
     plan.matches.push(match_set(
         [0; 16],
         false,

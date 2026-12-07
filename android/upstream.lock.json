@@ -8,7 +8,7 @@
     "commit": "96e4b2af9be2193d0dc86a7e3709b360c1b082e6",
     "pnpm": "10.24.0"
   },
-  "daemonVersion": "3.1.0-android-ksu.7",
+  "daemonVersion": "3.1.0-android-ksu.8",
   "runtimeSeed": {
     "repository": "Quan-0505/DaedNext-KernelSU",
     "tag": "v0.1.0-alpha10",

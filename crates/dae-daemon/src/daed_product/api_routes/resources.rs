@@ -39,6 +39,9 @@ pub(super) fn api_section_resource(
     let Some(id) = parts.first().and_then(|value| value.parse::<i64>().ok()) else {
         return HttpResponse::json(400, json!({"error": "invalid resource id"}));
     };
+    if parts.len() == 2 && parts[1] == "history" && request.method == "GET" {
+        return dae_product_control::section_history(&app.state, kind, id, request);
+    }
     if parts.len() == 2 && parts[1] == "select" {
         return match request.method.as_str() {
             "POST" => select_section(&app.state, kind, id),

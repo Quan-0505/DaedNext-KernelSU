@@ -2,7 +2,7 @@
 
 原生 Android 管理器，与 DaedNext KernelSU 模块共同工作。交互分工参考 [NetProxy Android Manager](https://github.com/Fanju6/NetProxy-Magisk/tree/main/src/android)，客户端与模块接口独立实现，未复制其 UI 或业务源码。
 
-当前源码版本 **0.1.17**（随 alpha10 首次发布）。桌面使用 C 版卡通叼刀鹅自适应图标，支持圆形、圆角方形及 Android 13 主题图标。首页采用选定的 B 版琉璃鹅核，代理启停使用有限时长的原生聚散／点亮动画。底部「资源」进入六宫格工作台，统一管理配置、DNS、路由、群组、节点和订阅；六项均为原生页面，使用统一图标、分类色、卡片和明暗主题。资源数量来自本机 API，节点数包含独立及订阅节点。支持「设置 → 外观」：跟随系统、浅色 · 云雾、深色 · 星夜。浅色使用暖灰白背景、近白卡片与墨紫主按钮；深色延续星夜风格。视觉参考 [Opal](https://opalapp.com/)，图形独立绘制，不包含 Opal 的图片、商标或字体；维护规范见 [DESIGN.md](DESIGN.md)。alpha11 ZIP 内包含原签名的 Manager 0.1.17。
+当前源码版本 **0.1.19（开发中）**；已发布版本为 0.1.17（随 alpha10 首次发布）。桌面使用 C 版卡通叼刀鹅自适应图标，支持圆形、圆角方形及 Android 13 主题图标。首页采用选定的 B 版琉璃鹅核，代理启停使用有限时长的原生聚散／点亮动画。底部「资源」进入六宫格工作台，统一管理配置、DNS、路由、群组、节点和订阅；六项均为原生页面，使用统一图标、分类色、卡片和明暗主题。资源数量来自本机 API，节点数包含独立及订阅节点。支持「设置 → 外观」：跟随系统、浅色 · 云雾、深色 · 星夜。浅色使用暖灰白背景、近白卡片与墨紫主按钮；深色延续星夜风格。视觉参考 [Opal](https://opalapp.com/)，图形独立绘制，不包含 Opal 的图片、商标或字体；维护规范见 [DESIGN.md](DESIGN.md)。alpha11 ZIP 内包含原签名的 Manager 0.1.17。
 
 ## 安装
 
@@ -58,7 +58,7 @@ $env:ANDROID_HOME = 'C:\Android\sdk'
 python android/manager/build.py
 ```
 
-输出 `android/dist/DaedNext-Manager-v0.1.17.apk`，版本名从 Manifest 读取。首次构建在 gitignored 的 `android/private/` 下创建本地 PKCS12 密钥和元数据，后续构建沿用同一身份。**请单独安全备份该目录中的签名材料**；缺失原密钥时不能覆盖更新既有 App。不要把密钥、密码或设备数据提交到 GitHub。
+输出 `android/dist/DaedNext-Manager-v0.1.19.apk`，版本名从 Manifest 读取。首次构建在 gitignored 的 `android/private/` 下创建本地 PKCS12 密钥和元数据，后续构建沿用同一身份。**请单独安全备份该目录中的签名材料**；缺失原密钥时不能覆盖更新既有 App。不要把密钥、密码或设备数据提交到 GitHub。
 
 运行 `python android/manager/test-text.py` 可检查多行条件、引号、注释、片段编辑与规则排序的保留行为；CI 同时执行这些纯 Java 检查及原生 App 编译。
 
@@ -87,3 +87,20 @@ alpha9 统一 KernelSU／Magisk／APatch 安装和服务脚本，仅允许 eBPF�
 底部四个图标使用独立的 DreamNavIconView：琉璃小屋、悬浮方块、环绕信号、星瓣齿轮，原生 Canvas 绘制蓝紫／冰蓝渐变、高光和选中光晕，没有静止循环动画。
 
 指标页通过现有 `/api/events/runtime` 接收核心每秒采样；模块状态仍每 6 秒检查。离开首页／运行概况或 App 进入后台时断开订阅，返回时重新连接。采样超过 5 秒、流量不可用或 Wi-Fi 策略直连时，不显示旧速率。CPU／RSS 仅代表后台核心；CPU 单核满载为 100%，多核可超过 100%。下载／上传只含代理转发，直连测速不计入；Speedtest 常用 Mbps，App 使用 MB/s（按 1024 换算），两者不能直接比较数字。指标单行自动缩放字号，避免高速时换行。`python android/manager/test-metrics.py` 检查 SSE 分帧、完整与增量事件、无关事件、截断和大小上限。
+
+
+## 手动网络诊断（Manager 0.1.18）
+
+从「智联 → 网络诊断」或「设置 → 维护 → 网络诊断」进入原生页面，点击「开始检查」。检查使用 App 自身 UID 和现有路由，不修改网络、WG、节点、订阅或 Wi-Fi 策略；离开页面停止本轮检查。支持明暗主题及中英文。
+
+- 接管层：后台服务、Wi-Fi 策略直连、运行时和 eBPF 挂载后置检查。策略直连时明确跳过 eBPF 验收，海外连接反映上游网络。
+- 隧道层：读取内核 WireGuard 接口、策略路由和当前 App 的 IPv4／IPv6 公网路由样本，区分关闭、内网分流、公网样本进入 WG、宽泛策略与证据不足。不会因接口存在而暂停代理。Android VPN 仅报告系统向本 App 可见的状态。
+- 连通层：系统 DNS、发往 223.5.5.5 的 UDP DNS、百度 HTTPS、Google HTTPS 204。检查使用固定地址、正常 TLS 校验，连接不跟随重定向。UDP DNS 成功不代表游戏或所有 UDP 协议正常；HTTPS 可达不等于已认证某个代理出口。
+- 切网提示：前后活动网络不同会提示重测；短暂切走又切回同一网络可能无法由首尾采样识别。
+
+「导出诊断报告」使用 Android 文件选择器保存 JSON，只含检查时间、枚举状态、耗时及 HTTP 状态码等白名单字段，不含配置、节点、订阅、SSID、IP、密钥或账户。没有自动上传。
+
+WG 读取依赖配套模块的 `daenextctl network-snapshot <app UID>` 只读接口；旧模块缺少接口时显示不可用，其他探测仍可执行。分类是路由证据提示，不能覆盖所有 UID／fwmark／应用私有 VPN 策略。运行 `python android/manager/test-diagnostics.py` 检查分类边界。
+
+
+Manager 0.1.19 新增分流查询、连接观察、节点批量管理、配置错误定位与历史、DNS 排查及功能能力协商。功能范围、接口与限制见 [原生网络工具](../docs/INSPECTOR.md)。需要配套核心，旧模块会明确显示未支持的功能。
