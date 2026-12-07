@@ -23,7 +23,7 @@
 
 当前版本 **alpha11 / Manager 0.1.17**。核心同步 DaeNext 上游，并修复 Android eBPF 对端命名空间路径和蜂窝出口验证问题。KernelSU 已在一加 13 上实测，Magisk／APatch 通过隔离脚本测试。见 [跨设备适配说明](android/docs/DEVICE-ADAPTER.md)。
 
-开发中的 **Manager 0.1.19 / 核心 3.1.0-android-ksu.8** 提供原生分流查询、连接观察、节点批量操作、配置错误定位与历史、DNS 排查和功能能力协商，保留 0.1.18 的 WG 与分层网络诊断。见 [网络工具说明](android/docs/INSPECTOR.md) 和 [验证记录](android/docs/VALIDATION.md)；尚未发布新的模块 ZIP。
+本地待验收版本 **alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9** 同步 DaeNext 上游，带来原生分流查询、连接观察、节点批量操作、配置历史、DNS 排查和 WG 网络诊断。参见 [网络工具说明](android/docs/INSPECTOR.md) 和 [验证记录](android/docs/VALIDATION.md)。
 
 ## 项目简介
 

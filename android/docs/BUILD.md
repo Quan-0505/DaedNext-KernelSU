@@ -66,7 +66,7 @@ git merge --no-ff upstream/work/boringssl
 更新 android/upstream.lock.json 的上游基线和 daemonVersion，再生成补丁：
 
 ```sh
-git diff <new-upstream-commit> -- crates Cargo.toml Cargo.lock > android/patches/android-complete.patch
+git diff --binary <new-upstream-commit> -- crates Cargo.toml Cargo.lock vendor/boring-sys > android/patches/android-complete.patch
 ```
 
 运行相关 Rust 回归和完整 Android 构建，在实机验证后再更新发布包。基础回归：

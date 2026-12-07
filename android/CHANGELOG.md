@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9（本地待验收）
+
+- 同步 DaeNext `work/boringssl` 至 `3d55a5fe`，整合原生 rtnetlink、TLS/证书、内存回收、准入控制、传输批处理与 DNS 更新。
+- 纳入 Manager 0.1.19 的配置历史、网络诊断与连接、DNS、分流检查工具。
+- 合入用户态直连 TCP 代理流量计数修正。Android 缩减四张未固定的 eBPF 映射表，保留复用映射表容量。
+- 配置校验调用运行时的 DNS 请求与响应规则编译，提前发现无效引用。
+
 ## 开发中 / Manager 0.1.19 / 核心 3.1.0-android-ksu.8
 
 - 增加认证后的功能能力协商、已保存配置分流预演、活动 TCP 与近期连接事件、活动核心 DNS 查询和 DNS 事件接口。

@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 410c986b..466087c3 100644
+index ce03b4e5..1abb4138 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1884,9 +1884,9 @@ dependencies = [
+@@ -1899,9 +1899,9 @@ dependencies = [
  
  [[package]]
  name = "libc"
@@ -15,7 +15,7 @@ index 410c986b..466087c3 100644
  [[package]]
  name = "libloading"
 diff --git a/Cargo.toml b/Cargo.toml
-index 999495c4..1e0509ed 100644
+index 635dfff8..31c66c0f 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -154,7 +154,8 @@ futures-util = "0.3"
@@ -43,8 +43,60 @@ index c99e412b..51c93ee3 100644
          if !features.is_empty() {
              command.arg("--features").arg(features.join(","));
          }
+diff --git a/crates/dae-daemon/src/config_validate.rs b/crates/dae-daemon/src/config_validate.rs
+index 9a6b6e69..1788ed4f 100644
+--- a/crates/dae-daemon/src/config_validate.rs
++++ b/crates/dae-daemon/src/config_validate.rs
+@@ -5,13 +5,43 @@ use dae_config::merger::merge_config_file;
+ use dae_config::schema::build_config;
+ 
+ pub fn validate_config_file(path: impl AsRef<Path>) -> Result<usize, String> {
+-    let merged = merge_config_file(path.as_ref().to_path_buf()).map_err(|err| err.to_string())?;
+-    build_config(&merged.sections)
+-        .map(|_| merged.entries.len())
+-        .map_err(|err| err.to_string())
++    let path = path.as_ref();
++    let merged = merge_config_file(path.to_path_buf()).map_err(|err| err.to_string())?;
++    let config = build_config(&merged.sections).map_err(|err| err.to_string())?;
++    validate_dns_config(&config, path.parent())?;
++    Ok(merged.entries.len())
++}
++
++pub(crate) fn validate_dns_config(config: &Config, config_dir: Option<&Path>) -> Result<(), String> {
++    dae_resident_dataplane::facade::validate_resident_dns_config(
++        config,
++        config_dir.into_iter().map(Path::to_path_buf),
++    )
++    .map_err(|err| format!("DNS configuration validation failed: {err}"))
+ }
+ 
+ pub fn load_config_file(path: impl AsRef<Path>) -> Result<Config, String> {
+     let merged = merge_config_file(path.as_ref().to_path_buf()).map_err(|err| err.to_string())?;
+     build_config(&merged.sections).map_err(|err| err.to_string())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dns_validation_checks_request_and_response_actions() {
++        for (block, action) in [("request", "missing_upstream"), ("response", "missing_upstream")] {
++            let text = format!(
++                "global {{}}\n routing {{ fallback: direct }}\n\
++                 dns {{ routing {{ {block} {{ qname(full:example.org) -> {action}\n fallback: {} }} }} }}",
++                if block == "request" { "asis" } else { "accept" }
++            );
++            let sections = dae_config::parser::parse_config(&text)
++                .expect("rule is syntactically valid");
++            let config = build_config(&sections).expect("schema accepts a rule action");
++            let err = validate_dns_config(&config, None).unwrap_err();
++            assert!(err.contains("missing_upstream"), "{err}");
++        }
++    }
++}
 diff --git a/crates/dae-daemon/src/daed_product.rs b/crates/dae-daemon/src/daed_product.rs
-index fe5db534..930cd595 100644
+index d82fe444..eadc7c29 100644
 --- a/crates/dae-daemon/src/daed_product.rs
 +++ b/crates/dae-daemon/src/daed_product.rs
 @@ -401,6 +401,7 @@ use self::http_server::*;
@@ -188,6 +240,21 @@ index d758c61e..fcc3a94d 100644
          match restore_runtime_from_state(
              &runtime,
              &options.state,
+diff --git a/crates/dae-daemon/src/daed_product/cli_commands/validate.rs b/crates/dae-daemon/src/daed_product/cli_commands/validate.rs
+index 5c1731e8..cb471f2d 100644
+--- a/crates/dae-daemon/src/daed_product/cli_commands/validate.rs
++++ b/crates/dae-daemon/src/daed_product/cli_commands/validate.rs
+@@ -158,8 +158,9 @@ pub(crate) fn validate_product_config_dir_with_state(
+         })?;
+         let plan = prepare_runtime_materialization_plan_with_connection(conn)
+             .map_err(|err| format!("runtime materialization validation failed: {err}"))?;
+-        build_runtime_config_from_content(&plan.content)
++        let config = build_runtime_config_from_content(&plan.content)
+             .map_err(|err| format!("runtime config validation failed: {err}"))?;
++        crate::config_validate::validate_dns_config(&config, Some(config_dir))?;
+         if let Value::Object(map) = &mut report {
+             map.insert(
+                 "runtimeValidation".to_owned(),
 diff --git a/crates/dae-daemon/src/daed_product/local_control.rs b/crates/dae-daemon/src/daed_product/local_control.rs
 index 737e243b..86230d68 100644
 --- a/crates/dae-daemon/src/daed_product/local_control.rs
@@ -379,10 +446,10 @@ index 00000000..2531834d
 +        .map_err(|e| e.to_string())?
 +}
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager.rs b/crates/dae-daemon/src/daed_product/runtime_manager.rs
-index 28896c6f..9ed39aaa 100644
+index 061d3b36..186437c9 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager.rs
-@@ -354,6 +354,9 @@ impl ProductRuntimeManager {
+@@ -370,6 +370,9 @@ impl ProductRuntimeManager {
      fn new_with_state(state: Option<PathBuf>) -> Self {
          let coordinator = RuntimeApplyCoordinator::new();
          let domain = ProductRuntimeDomain::new(coordinator.clone());
@@ -392,8 +459,8 @@ index 28896c6f..9ed39aaa 100644
          let interface_recovery = ProductRuntimeInterfaceRecoverySupervisor::start(
              coordinator.clone(),
              domain.lifecycle().clone(),
-@@ -457,11 +460,40 @@ fn reload_prepared_product_runtime_with_config_content(
- ) -> Result<RuntimeStartOutcome, String> {
+@@ -486,14 +489,40 @@ fn reload_prepared_product_runtime_with_config_content(
+         .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
      let config = Arc::clone(prepared.config());
      let desired_identity = prepared.transition_identity();
 +    if inner
@@ -401,9 +468,6 @@ index 28896c6f..9ed39aaa 100644
 +        .map_err(|_| "runtime policy lock poisoned")?
 +        .network_policy_paused
 +    {
-+        let _lifecycle = lifecycle
-+            .lock()
-+            .map_err(|_| "runtime lifecycle lock poisoned")?;
 +        let mut state = inner.lock().map_err(|_| "runtime policy lock poisoned")?;
 +        if !state.network_policy_paused || state.runtime.is_some() {
 +            return Err(
@@ -423,17 +487,21 @@ index 28896c6f..9ed39aaa 100644
          let state = inner
              .lock()
              .map_err(|_| "product runtime manager lock poisoned".to_owned())?;
-+        // Host state can change while `wan_interface: auto` and the rest of
-+        // the configuration remain identical. A recovery request must replace
-+        // the physical runtime, not take the metadata-only NoChange path.
-         match (state.runtime.as_ref(), state.config.as_deref()) {
-+            (Some(_), _) if source == PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE => {
-+                RuntimeTransitionClass::KernelRebind
-+            }
-             (Some(_), Some(active)) => classify_runtime_transition(
-                 active,
-                 state.transition_identity,
-@@ -508,6 +540,20 @@ fn reload_prepared_product_runtime_with_config_content(
+-        if let Some(snapshot) = snapshot {
++        let transition = if let Some(snapshot) = snapshot {
+             snapshot.transition_for_activation(&state)?
+         } else {
+             prepared.transition_from(&state)
++        };
++        // Android can change the WAN while its auto configuration remains the same.
++        if source == PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE && state.runtime.is_some() {
++            RuntimeTransitionClass::KernelRebind
++        } else {
++            transition
+         }
+     };
+     match transition {
+@@ -530,6 +559,20 @@ fn reload_prepared_product_runtime_with_config_content(
      }
  }
  
@@ -454,7 +522,7 @@ index 28896c6f..9ed39aaa 100644
  fn process_baseline_after_physical_start(
      previous: Option<&Config>,
      desired: &Config,
-@@ -726,8 +772,10 @@ fn replace_prepared_product_runtime_with_config_content(
+@@ -742,8 +785,10 @@ fn replace_prepared_product_runtime_with_config_content(
          .restore_cache
          .then(|| previous_dns_reload_snapshot.clone())
          .flatten();
@@ -467,7 +535,7 @@ index 28896c6f..9ed39aaa 100644
      let previous_cleanup_report = if previous_runtime_was_running {
          cleanup_replacement_before_start(inner, lifecycle_epoch, previous_runtime)?
      } else {
-@@ -746,6 +794,10 @@ fn replace_prepared_product_runtime_with_config_content(
+@@ -762,6 +807,10 @@ fn replace_prepared_product_runtime_with_config_content(
          Ok((runtime, mut report)) => {
              if let Value::Object(report) = &mut report {
                  report.insert("transition".to_owned(), json!(transition.name()));
@@ -478,7 +546,7 @@ index 28896c6f..9ed39aaa 100644
                  report.insert(
                      "previousRuntimeCleanup".to_owned(),
                      previous_cleanup_report.clone().unwrap_or(Value::Null),
-@@ -955,6 +1007,10 @@ impl ProductRuntimeManager {
+@@ -987,6 +1036,10 @@ impl ProductRuntimeManager {
          }
          let mut rendered = snapshot.render();
          if let Value::Object(object) = &mut rendered {
@@ -489,7 +557,7 @@ index 28896c6f..9ed39aaa 100644
              object.insert("pprof".to_owned(), self.pprof_runtime.status());
          }
          rendered
-@@ -1041,6 +1097,13 @@ impl ProductRuntimeManager {
+@@ -1073,6 +1126,13 @@ impl ProductRuntimeManager {
              .unwrap_or(u64::MAX)
      }
  
@@ -504,10 +572,10 @@ index 28896c6f..9ed39aaa 100644
          self.inner()
              .lock()
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
-index 03657f60..ce346331 100644
+index e1daf86f..87d2ad0a 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager/recovery.rs
-@@ -141,7 +141,7 @@ fn reload_resident_interface_if_current(
+@@ -142,7 +142,7 @@ fn reload_resident_interface_if_current(
      request: &ResidentInterfaceRecoveryRequest,
      state: Option<&Path>,
  ) -> Result<(), String> {
@@ -516,7 +584,7 @@ index 03657f60..ce346331 100644
          let inner = inner
              .lock()
              .map_err(|_| "product runtime manager lock poisoned".to_owned())?;
-@@ -170,9 +170,10 @@ fn reload_resident_interface_if_current(
+@@ -171,9 +171,10 @@ fn reload_resident_interface_if_current(
                  .clone()
                  .ok_or_else(|| "interface recovery active config is missing".to_owned())?,
              inner.config_content.clone(),
@@ -528,7 +596,7 @@ index 03657f60..ce346331 100644
      reload_prepared_product_runtime_with_config_content(
          lifecycle,
          inner,
-@@ -188,6 +189,19 @@ fn reload_resident_interface_if_current(
+@@ -190,6 +191,19 @@ fn reload_resident_interface_if_current(
      Ok(())
  }
  
@@ -548,7 +616,7 @@ index 03657f60..ce346331 100644
  fn recovered_runtime_identity(
      inner: &Arc<Mutex<ProductRuntimeState>>,
      request: &ResidentInterfaceRecoveryRequest,
-@@ -233,6 +247,72 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
+@@ -235,6 +249,72 @@ fn sleep_interface_recovery_poll(stop: &AtomicBool) {
  mod tests {
      use super::*;
  
@@ -692,7 +760,7 @@ index 59417aa3..704b5a57 100644
 +    }
 +}
 diff --git a/crates/dae-daemon/src/daed_product/runtime_manager/stop.rs b/crates/dae-daemon/src/daed_product/runtime_manager/stop.rs
-index 6a755a05..835e41c0 100644
+index 72b159bc..486884ec 100644
 --- a/crates/dae-daemon/src/daed_product/runtime_manager/stop.rs
 +++ b/crates/dae-daemon/src/daed_product/runtime_manager/stop.rs
 @@ -12,6 +12,49 @@ pub(in crate::daed_product) struct PreparedProductRuntimeStop<'a> {
@@ -1358,10 +1426,10 @@ index 00000000..f97e99dc
 +    }
 +}
 diff --git a/crates/dae-daemon/src/production_runtime_owner/command.rs b/crates/dae-daemon/src/production_runtime_owner/command.rs
-index 33fd20e0..37a80712 100644
+index 35215f8e..2e2053ac 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/command.rs
 +++ b/crates/dae-daemon/src/production_runtime_owner/command.rs
-@@ -94,7 +94,7 @@ pub(super) fn iface_exists(iface: &str) -> bool {
+@@ -90,7 +90,7 @@ pub(super) fn iface_exists(iface: &str) -> bool {
  }
  
  pub(super) fn netns_exists(name: &str) -> bool {
@@ -1371,7 +1439,7 @@ index 33fd20e0..37a80712 100644
          .any(|parent| PathBuf::from(parent).join(name).exists())
  }
 diff --git a/crates/dae-daemon/src/production_runtime_owner/native_ebpf/attach_backend.rs b/crates/dae-daemon/src/production_runtime_owner/native_ebpf/attach_backend.rs
-index 1af67620..3e5a8232 100644
+index f15c5af1..894fd358 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/native_ebpf/attach_backend.rs
 +++ b/crates/dae-daemon/src/production_runtime_owner/native_ebpf/attach_backend.rs
 @@ -115,7 +115,7 @@ impl NativeEbpfRuntimeState {
@@ -1616,10 +1684,10 @@ index 9a748e1a..91ca3224 100644
  
  fn cleanup_runtime_artifact_root(root: &Path, prefix: &str, current_artifact_dir: Option<&Path>) {
 diff --git a/crates/dae-daemon/src/production_runtime_owner/resident/start_flow.rs b/crates/dae-daemon/src/production_runtime_owner/resident/start_flow.rs
-index 8805ba81..cb274824 100644
+index 2fcb2975..afadbe0b 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/resident/start_flow.rs
 +++ b/crates/dae-daemon/src/production_runtime_owner/resident/start_flow.rs
-@@ -232,6 +232,7 @@ pub(super) fn start_with_options(
+@@ -243,6 +243,7 @@ pub(super) fn start_with_options(
          // WAN and LAN attach phase finishes. It cannot survive a reset/rebind.
          let routing_required = ok && options.native_ebpf_requested;
          let pname_rules_required = resident_routing_requires_process_name(config);
@@ -1627,7 +1695,7 @@ index 8805ba81..cb274824 100644
          let prepare =
              |native_runtime: &mut NativeEbpfRuntimeState,
               context: &mut (&mut Vec<Value>, &mut ResidentRoutingApplyCache)| {
-@@ -239,7 +240,7 @@ pub(super) fn start_with_options(
+@@ -250,7 +251,7 @@ pub(super) fn start_with_options(
                  let routing_map_id = native_runtime
                      .loaded_map_id("routing_map")
                      .ok_or_else(|| "native peer load did not expose routing_map".to_owned())?;
@@ -1636,7 +1704,7 @@ index 8805ba81..cb274824 100644
                      routing_map_id,
                      native_runtime.loaded_map_id("lpm_array_map"),
                      native_runtime.loaded_map_id("outbound_connectivity_map"),
-@@ -256,6 +257,9 @@ pub(super) fn start_with_options(
+@@ -267,6 +268,9 @@ pub(super) fn start_with_options(
                  "outbound_connectivity_map_id": native_runtime.loaded_map_id("outbound_connectivity_map"),
                  "routing": routing,
              }));
@@ -1646,7 +1714,7 @@ index 8805ba81..cb274824 100644
                  Ok(())
              };
          let mut attach =
-@@ -443,7 +447,7 @@ pub(super) fn start_with_options(
+@@ -458,7 +462,7 @@ pub(super) fn start_with_options(
              resident_cgroup_attach,
              resident_wan_attach,
              resident_lan_attach,
@@ -1655,7 +1723,7 @@ index 8805ba81..cb274824 100644
          ) = if routing_required {
              with_prepared_routing(
                  &mut native_runtime,
-@@ -457,6 +461,14 @@ pub(super) fn start_with_options(
+@@ -472,6 +476,14 @@ pub(super) fn start_with_options(
              attach(&mut native_runtime, &mut context)?
          };
          ok = attached;
@@ -1671,10 +1739,10 @@ index 8805ba81..cb274824 100644
          let resident_dataplane = if ok {
              match live_handoff.as_ref() {
 diff --git a/crates/dae-daemon/src/production_runtime_owner/resident_interfaces.rs b/crates/dae-daemon/src/production_runtime_owner/resident_interfaces.rs
-index 5467a8c7..0441e4d8 100644
+index 74ad9a16..da66ac53 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/resident_interfaces.rs
 +++ b/crates/dae-daemon/src/production_runtime_owner/resident_interfaces.rs
-@@ -22,6 +22,7 @@ pub(super) const ARPHRD_CSLIP: u16 = 257;
+@@ -21,6 +21,7 @@ pub(super) const ARPHRD_CSLIP: u16 = 257;
  pub(super) const ARPHRD_SLIP6: u16 = 258;
  pub(super) const ARPHRD_CSLIP6: u16 = 259;
  pub(super) const ARPHRD_PPP: u16 = 512;
@@ -1682,7 +1750,7 @@ index 5467a8c7..0441e4d8 100644
  pub(super) const ARPHRD_TUNNEL: u16 = 768;
  pub(super) const ARPHRD_TUNNEL6: u16 = 769;
  #[cfg(test)]
-@@ -44,7 +45,12 @@ pub(crate) fn resident_interface_validation_checks(
+@@ -43,7 +44,12 @@ pub(crate) fn resident_interface_validation_checks(
      wan_ifaces: &[String],
  ) -> Vec<Value> {
      let mut checks = Vec::new();
@@ -1696,7 +1764,7 @@ index 5467a8c7..0441e4d8 100644
      push_check(
          &mut checks,
          "resident-lan-interface-configured",
-@@ -368,7 +374,7 @@ fn configure_resident_wan_accept_ra(
+@@ -367,7 +373,7 @@ fn configure_resident_wan_accept_ra(
  pub(super) fn link_layer_from_arphrd(arphrd: u16) -> TcAttachLayer {
      match arphrd {
          ARPHRD_SLIP | ARPHRD_CSLIP | ARPHRD_SLIP6 | ARPHRD_CSLIP6 | ARPHRD_PPP | ARPHRD_TUNNEL
@@ -1705,68 +1773,54 @@ index 5467a8c7..0441e4d8 100644
          _ => TcAttachLayer::L2,
      }
  }
-@@ -431,21 +437,47 @@ fn default_route_ifaces_from_ip(family: &str) -> Result<Vec<String>, String> {
-         .args([family, "-o", "route", "show", "default"])
-         .output()
-         .map_err(|err| format!("failed to run ip {family} route show default: {err}"))?;
--    if !output.status.success() {
--        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
--        return Err(format!(
--            "ip {family} route show default exited with status {}{}",
--            output.status,
--            if stderr.is_empty() {
--                String::new()
--            } else {
--                format!(": {stderr}")
-+    #[cfg(not(target_os = "android"))]
-+    if output.status.success() {
-+        let ifaces = parse_default_route_ifaces(&String::from_utf8_lossy(&output.stdout));
-+        if !ifaces.is_empty() {
-+            return Ok(ifaces);
-+        }
-+    }
-+    // Android keeps the default route in per-interface tables, so
-+    // `route show default` on the main table is empty. Probe the route that a
-+    // real destination would take instead: it resolves to the active WAN
-+    // interface for both Wi-Fi (wlan0) and cellular (rmnet_dataN).
-+    let probe = if family == "-6" {
-+        "2606:4700:4700::1111"
-+    } else {
-+        "1.1.1.1"
-+    };
-+    if let Ok(probe_output) = Command::new("ip")
-+        .args([family, "-o", "route", "get", probe])
-+        .output()
-+    {
-+        if probe_output.status.success() {
-+            let ifaces = parse_default_route_ifaces(&String::from_utf8_lossy(&probe_output.stdout));
-+            #[cfg(target_os = "android")]
-+            let ifaces = ifaces
-+                .into_iter()
-+                .filter(|iface| iface != "lo" && iface != "dummy0")
-+                .collect::<Vec<_>>();
-+            if !ifaces.is_empty() {
-+                return Ok(ifaces);
-             }
--        ));
-+        }
+@@ -403,7 +409,12 @@ fn default_route_wan_ifaces() -> Result<Vec<String>, String> {
+     let mut ifaces = Vec::new();
+     let mut errors = Vec::new();
+     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+-        match super::topology_netlink::default_route_interfaces(family) {
++        #[cfg(target_os = "android")]
++        let routes = default_route_ifaces_from_ip(family);
++        #[cfg(not(target_os = "android"))]
++        let routes = super::topology_netlink::default_route_interfaces(family)
++            .map_err(|error| error.to_string());
++        match routes {
+             Ok(route_ifaces) => {
+                 for iface in route_ifaces {
+                     push_unique_iface(&mut ifaces, &iface);
+@@ -425,6 +436,32 @@ fn default_route_wan_ifaces() -> Result<Vec<String>, String> {
      }
--    Ok(parse_default_route_ifaces(&String::from_utf8_lossy(
--        &output.stdout,
--    )))
-+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-+    Err(format!(
-+        "ip {family} route show default returned no default route{}",
-+        if stderr.is_empty() {
-+            String::new()
-+        } else {
-+            format!(": {stderr}")
-+        }
-+    ))
  }
  
- fn parse_default_route_ifaces(output: &str) -> Vec<String> {
-@@ -596,6 +628,8 @@ mod tests {
++#[cfg(target_os = "android")]
++fn default_route_ifaces_from_ip(family: u8) -> Result<Vec<String>, String> {
++    // netd chooses per-network tables with policy rules; a route dump
++    // includes defaults for inactive cellular and dummy interfaces.
++    let (option, destination) = if family == libc::AF_INET6 as u8 {
++        ("-6", "2606:4700:4700::1111")
++    } else {
++        ("-4", "1.1.1.1")
++    };
++    let result = std::process::Command::new("ip")
++        .args([option, "-o", "route", "get", destination])
++        .output()
++        .map_err(|error| format!("look up Android WAN for {option}: {error}"))?;
++    if !result.status.success() {
++        return Err(String::from_utf8_lossy(&result.stderr).trim().into());
++    }
++    let output = String::from_utf8_lossy(&result.stdout);
++    let iface = output
++        .split_whitespace()
++        .skip_while(|token| *token != "dev")
++        .nth(1)
++        .filter(|iface| !matches!(*iface, "lo" | "dummy0"));
++    iface.map(|name| vec![name.to_owned()])
++        .ok_or_else(|| format!("no physical Android WAN for {option}"))
++}
++
+ fn push_unique_iface(ifaces: &mut Vec<String>, iface: &str) {
+     let iface = iface.trim();
+     if !iface.is_empty() && !ifaces.iter().any(|seen| seen == iface) {
+@@ -556,6 +593,8 @@ mod tests {
          assert_eq!(link_layer_from_arphrd(ARPHRD_SLIP6), TcAttachLayer::L3);
          assert_eq!(link_layer_from_arphrd(ARPHRD_CSLIP6), TcAttachLayer::L3);
          assert_eq!(link_layer_from_arphrd(ARPHRD_PPP), TcAttachLayer::L3);
@@ -1776,84 +1830,83 @@ index 5467a8c7..0441e4d8 100644
          assert_eq!(link_layer_from_arphrd(ARPHRD_TUNNEL6), TcAttachLayer::L3);
          assert_eq!(link_layer_from_arphrd(ARPHRD_NONE), TcAttachLayer::L3);
 diff --git a/crates/dae-daemon/src/production_runtime_owner/topology/netns_setup.rs b/crates/dae-daemon/src/production_runtime_owner/topology/netns_setup.rs
-index 9530970f..3e4aaf35 100644
+index 8e79b8b0..37d2db30 100644
 --- a/crates/dae-daemon/src/production_runtime_owner/topology/netns_setup.rs
 +++ b/crates/dae-daemon/src/production_runtime_owner/topology/netns_setup.rs
-@@ -117,11 +117,23 @@ pub(crate) fn assign_production_netns_id(
-         CommandSpec::new("ip", ["netns", "list-id"]),
-     );
-     let before = parse_used_netns_ids(before_step["stdout"].as_str().unwrap_or_default());
--    let assign_step = run_observation_step(
-+    let mut assign_step = run_observation_step(
-         steps,
-         "assign-production-netns-id-auto",
-         CommandSpec::new("ip", ["netns", "set", PRODUCTION_NETNS, "auto"]),
-     );
-+    // Android toybox rejects "auto". A previous generation can retain its
-+    // namespace while sockets finish closing, so its id must not be reused.
-+    if assign_step["status"].as_str() != Some("pass") && configured_dae_netns_id > 0 {
-+        if let Some(id) = unused_explicit_netns_id(&before, configured_dae_netns_id) {
-+            let explicit = id.to_string();
-+            assign_step = run_observation_step(
-+                steps,
-+                "assign-production-netns-id-explicit",
-+                CommandSpec::new("ip", ["netns", "set", PRODUCTION_NETNS, explicit.as_str()]),
-+            );
-+        }
-+    }
-     if assign_step["status"].as_str() != Some("pass") {
-         steps.push(json!({
-             "name": "assign-production-netns-id-summary",
-@@ -180,6 +192,16 @@ pub(crate) fn new_netns_id_after_auto(
-     after.difference(before).next().copied()
+@@ -94,6 +94,7 @@ pub(crate) fn setup_production_topology_with_link_mode(
+     true
  }
  
-+pub(crate) fn unused_explicit_netns_id(used: &BTreeSet<u32>, preferred: u32) -> Option<u32> {
-+    let maximum = i32::MAX as u32;
-+    if preferred == 0 || preferred > maximum {
-+        return None;
-+    }
-+    (preferred..=maximum)
-+        .chain(1..preferred)
-+        .find(|id| !used.contains(id))
-+}
 +
  pub(crate) fn effective_dae_netns_id(steps: &[Value], requested_dae_netns_id: u32) -> u32 {
      steps
          .iter()
-diff --git a/crates/dae-daemon/src/production_runtime_owner/topology/tests.rs b/crates/dae-daemon/src/production_runtime_owner/topology/tests.rs
-index 98fb03e1..6e44f203 100644
---- a/crates/dae-daemon/src/production_runtime_owner/topology/tests.rs
-+++ b/crates/dae-daemon/src/production_runtime_owner/topology/tests.rs
-@@ -36,4 +36,28 @@ mod tests {
-         let after = BTreeSet::from([49, 50]);
-         assert_eq!(new_netns_id_after_auto(&before, &after), Some(50));
-     }
-+
-+    #[test]
-+    fn explicit_netns_id_skips_namespaces_retained_by_previous_generation() {
-+        let before = parse_used_netns_ids("nsid 49\nnsid 50\n");
-+        let allocated = unused_explicit_netns_id(&before, 49).unwrap();
-+        assert_eq!(allocated, 51);
-+        let mut after = before.clone();
-+        after.insert(allocated);
-+        assert_eq!(new_netns_id_after_auto(&before, &after), Some(51));
-+        let steps = vec![json!({
-+            "name": "assign-production-netns-id-summary",
-+            "status": "pass",
-+            "effective_dae_netns_id": allocated,
-+        })];
-+        assert_eq!(effective_dae_netns_id(&steps, 49), allocated);
-+    }
-+
-+    #[test]
-+    fn explicit_netns_id_keeps_free_preference_and_respects_kernel_range() {
-+        assert_eq!(unused_explicit_netns_id(&BTreeSet::from([12]), 49), Some(49));
-+        assert_eq!(unused_explicit_netns_id(&BTreeSet::from([i32::MAX as u32]), i32::MAX as u32), Some(1));
-+        assert_eq!(unused_explicit_netns_id(&BTreeSet::new(), 0), None);
-+        assert_eq!(unused_explicit_netns_id(&BTreeSet::new(), u32::MAX), None);
-+    }
+diff --git a/crates/dae-daemon/src/production_runtime_owner/topology_netlink.rs b/crates/dae-daemon/src/production_runtime_owner/topology_netlink.rs
+index d67b672c..9f76d12d 100644
+--- a/crates/dae-daemon/src/production_runtime_owner/topology_netlink.rs
++++ b/crates/dae-daemon/src/production_runtime_owner/topology_netlink.rs
+@@ -4,7 +4,7 @@ use std::io;
+ use std::net::IpAddr;
+ use std::os::fd::AsRawFd;
+ use std::os::unix::ffi::OsStrExt;
+-use std::path::Path;
++use std::path::PathBuf;
+ 
+ use dae_netutil::rtnetlink::{attr, find_attr, malformed, request};
+ use serde_json::{Value, json};
+@@ -73,10 +73,23 @@ pub(super) fn create_pair(host: &str, peer: &str, netkit: bool, no_scrub: bool)
+     Ok(())
  }
+ 
+-// Named network namespaces are namespace files mounted under /run/netns.
++// Match the directory used by the platform's ip tool and Aya namespace lookup.
++fn namespace_directory() -> PathBuf {
++    std::env::var_os("DAE_NETNS_DIR")
++        .filter(|value| !value.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(|| {
++            PathBuf::from(if cfg!(target_os = "android") {
++                "/mnt/run"
++            } else {
++                "/run/netns"
++            })
++        })
++}
++
+ pub(super) fn create_namespace(name: &str) -> io::Result<()> {
+-    let directory = Path::new("/run/netns");
+-    std::fs::create_dir_all(directory)?;
++    let directory = namespace_directory();
++    std::fs::create_dir_all(&directory)?;
+     let path = directory.join(name);
+     let target = CString::new(path.as_os_str().as_bytes())?;
+     let _placeholder = File::options().write(true).create_new(true).open(&path)?;
+@@ -110,7 +123,7 @@ pub(super) fn create_namespace(name: &str) -> io::Result<()> {
+ }
+ 
+ pub(super) fn delete_namespace(name: &str) -> io::Result<()> {
+-    let path = Path::new("/run/netns").join(name);
++    let path = namespace_directory().join(name);
+     let target = CString::new(path.as_os_str().as_bytes())?;
+     if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+         let error = io::Error::last_os_error();
+@@ -226,7 +239,7 @@ fn with_ip_bytes<T>(address: IpAddr, operation: impl FnOnce(u8, &[u8]) -> T) ->
+ }
+ 
+ pub(super) fn open_namespace(name: &str) -> io::Result<File> {
+-    File::open(Path::new("/run/netns").join(name))
++    File::open(namespace_directory().join(name))
+ }
+ 
+ pub(super) fn assign_namespace_id(namespace: &File) -> io::Result<u32> {
+@@ -369,6 +382,7 @@ fn link_header(index: u32, up: bool) -> Vec<u8> {
+     header
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ pub(super) fn default_route_interfaces(family: u8) -> io::Result<Vec<String>> {
+     let mut ifaces = Vec::new();
+     for route in dae_netutil::rtnetlink::default_routes(family)? {
 diff --git a/crates/dae-ebpf-program/Cargo.toml b/crates/dae-ebpf-program/Cargo.toml
 index 44617af9..e3351406 100644
 --- a/crates/dae-ebpf-program/Cargo.toml
@@ -1866,8 +1919,65 @@ index 44617af9..e3351406 100644
  
  [dependencies]
  aya-ebpf.workspace = true
+diff --git a/crates/dae-ebpf-program/src/maps.rs b/crates/dae-ebpf-program/src/maps.rs
+index 63ad8a8b..bf08d02a 100644
+--- a/crates/dae-ebpf-program/src/maps.rs
++++ b/crates/dae-ebpf-program/src/maps.rs
+@@ -23,6 +23,16 @@ const BPF_F_NO_PREALLOC: u32 = 1;
+ const PIN_NONE: u32 = 0;
+ const PIN_BY_NAME: u32 = 1;
+ 
++// Size unpinned flow caches for a phone without changing any pinned map ABI.
++// A full UDP connection map still follows the existing measured insert-failure path.
++const fn phone_map_entries(gateway: u32) -> u32 {
++    if cfg!(feature = "android-fwmark") {
++        32_768
++    } else {
++        gateway
++    }
++}
++
+ #[repr(transparent)]
+ pub struct RawMap {
+     def: UnsafeCell<bpf_map_def>,
+@@ -114,7 +124,7 @@ static REDIRECT_TRACK: RawMap = RawMap::new(
+     BPF_MAP_TYPE_LRU_HASH,
+     size_of::<BpfRedirectKey>(),
+     size_of::<BpfRedirectEntry>(),
+-    65_536,
++    phone_map_entries(65_536),
+     0,
+     PIN_NONE,
+ );
+@@ -124,7 +134,7 @@ static REDIRECT_UDP: RawMap = RawMap::new(
+     BPF_MAP_TYPE_LRU_HASH,
+     size_of::<BpfRedirectKey>(),
+     size_of::<BpfRedirectEntry>(),
+-    65_536,
++    phone_map_entries(65_536),
+     0,
+     PIN_NONE,
+ );
+@@ -172,7 +182,7 @@ static DOMAIN_ROUTING_MAP: RawMap = RawMap::new(
+     BPF_MAP_TYPE_LRU_HASH,
+     size_of::<[u32; 4]>(),
+     size_of::<BpfDomainRouting>(),
+-    MAX_DOMAIN_ROUTING_NUM,
++    phone_map_entries(MAX_DOMAIN_ROUTING_NUM),
+     0,
+     PIN_NONE,
+ );
+@@ -216,7 +226,7 @@ static UDP_CONN_STATE_MAP: BtfMapDef<
+     BpfTuplesKey,
+     BpfUdpConnState,
+     { BPF_MAP_TYPE_HASH as usize },
+-    { MAX_DST_MAPPING_NUM as usize },
++    { phone_map_entries(MAX_DST_MAPPING_NUM) as usize },
+ > = BtfMapDef::new();
+ 
+ #[inline(always)]
 diff --git a/crates/dae-ebpf-program/src/routing.rs b/crates/dae-ebpf-program/src/routing.rs
-index 21025d5f..a1ac8caf 100644
+index 2047d999..b33d7470 100644
 --- a/crates/dae-ebpf-program/src/routing.rs
 +++ b/crates/dae-ebpf-program/src/routing.rs
 @@ -14,7 +14,12 @@ use crate::packet::{self, IPPROTO_TCP, ParsedPacket};
@@ -1992,7 +2102,7 @@ index 21025d5f..a1ac8caf 100644
  #[inline(always)]
  unsafe fn init_route_ctx(ctx: *mut RouteCtx, params: *const RouteParams) {
      unsafe {
-@@ -424,7 +474,7 @@ extern "C" fn route_loop_cb(index: u32, data: *mut c_void) -> i64 {
+@@ -412,7 +462,7 @@ extern "C" fn route_loop_cb(index: u32, data: *mut c_void) -> i64 {
                      route_state_or(ctx, ROUTE_GOOD_SUBRULE);
                  }
              } else if kind == MATCH_TYPE_DOMAIN_SET {
@@ -2001,7 +2111,7 @@ index 21025d5f..a1ac8caf 100644
                      route_state_or(ctx, ROUTE_GOOD_SUBRULE);
                  }
              } else if kind == MATCH_TYPE_PROCESS_NAME {
-@@ -636,6 +686,33 @@ mod tests {
+@@ -624,6 +674,33 @@ mod tests {
  
      const HELPER_PARENT_ARGV0_BASENAME: &[u8] = b"daed";
  
@@ -2847,16 +2957,30 @@ index 00000000..9f7d06a7
 +    }
 +}
 diff --git a/crates/dae-resident-dataplane/src/facade.rs b/crates/dae-resident-dataplane/src/facade.rs
-index b2ee367f..ea85de13 100644
+index b2ee367f..086808e0 100644
 --- a/crates/dae-resident-dataplane/src/facade.rs
 +++ b/crates/dae-resident-dataplane/src/facade.rs
-@@ -60,3 +60,6 @@ pub use super::host_routing_plan::{
+@@ -60,3 +60,20 @@ pub use super::host_routing_plan::{
      ResidentDomainSet, build_resident_userspace_routing_matcher, build_routing_plan,
      build_routing_plan_with_asset_dirs,
  };
 +
 +pub use super::inspector::routing_preview;
 +pub use dae_resident_core::events::observation::snapshot as observation_snapshot;
++
++/// Compile the same DNS matchers as runtime startup without starting workers.
++pub fn validate_resident_dns_config(
++    config: &dae_config::Config,
++    asset_dirs: impl IntoIterator<Item = impl Into<std::path::PathBuf>>,
++) -> Result<(), String> {
++    let geodata = ResidentGeodataStore::new(asset_dirs);
++    dae_resident_dns::build_resident_dns_plan_with_refresh_interval(
++        config,
++        &geodata,
++        std::time::Duration::from_secs(60),
++    )
++    .map(|_| ())
++}
 diff --git a/crates/dae-resident-dataplane/src/host_routing_plan/build.rs b/crates/dae-resident-dataplane/src/host_routing_plan/build.rs
 index 99c3b255..4c6f440c 100644
 --- a/crates/dae-resident-dataplane/src/host_routing_plan/build.rs
@@ -2976,10 +3100,10 @@ index 00000000..11770089
 +    )
 +}
 diff --git a/crates/dae-resident-dataplane/src/lib.rs b/crates/dae-resident-dataplane/src/lib.rs
-index 287b9635..29289ff5 100644
+index e58446fe..9635bae3 100644
 --- a/crates/dae-resident-dataplane/src/lib.rs
 +++ b/crates/dae-resident-dataplane/src/lib.rs
-@@ -43,6 +43,7 @@ mod execution;
+@@ -44,6 +44,7 @@ mod execution;
  pub mod facade;
  pub(crate) mod geodata;
  pub(crate) mod host_routing_plan;
@@ -3023,10 +3147,10 @@ index dd2cfd98..717d8695 100644
          let mut metrics = self.owner.metrics_snapshot();
          metrics["generationDrain"] = self.generation_drain.snapshot();
 diff --git a/crates/dae-resident-dataplane/src/tcp/accept_loop.rs b/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
-index 96eaf0a1..23798064 100644
+index 90f78cab..265f097c 100644
 --- a/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
 +++ b/crates/dae-resident-dataplane/src/tcp/accept_loop.rs
-@@ -233,6 +233,7 @@ fn spawn_async_tcp_flow(
+@@ -245,6 +245,7 @@ fn spawn_async_tcp_flow(
      lease: super::flow_registry::ResidentTcpFlowLease,
  ) {
      let peer = resident_tcp_accepted_endpoint(peer);
@@ -3121,52 +3245,71 @@ index 6bed4442..18f4eca5 100644
      assert_eq!(admission.snapshot()["used"], 0);
  }
 diff --git a/crates/dae-resident-dns/src/runtime/mod.rs b/crates/dae-resident-dns/src/runtime/mod.rs
-index d4d310b2..a3500fd4 100644
+index 47d3a710..e05ba128 100644
 --- a/crates/dae-resident-dns/src/runtime/mod.rs
 +++ b/crates/dae-resident-dns/src/runtime/mod.rs
-@@ -786,6 +786,10 @@ pub async fn handle_resident_dns_local_trace_async(
-     .await;
-     result.map(|mut result| {
-         result.trace.transport_attempts = transport_attempts;
-+        if dae_resident_core::events::observation::interested("dns_query_completed"){
-+            let t=&result.trace;
-+            dae_resident_core::events::observation::record(&serde_json::json!({"event":"dns_query_completed","qname":t.qname,"qtype":t.qtype,"cache":t.cache,"request_routing":t.request_routing,"response_routing":t.response_routing,"upstream":t.upstream,"rcode":t.rcode,"total_ms":t.total_ms}));
-+        }
-         result
-     })
+@@ -794,6 +794,20 @@ async fn handle_resident_dns_bind_trace_async(
+         result.response = crate::udp_response::fit_udp_response(&request, result.response)?;
+     }
+     result.trace.transport_attempts = transport_attempts;
++    if dae_resident_core::events::observation::interested("dns_query_completed") {
++        let trace = &result.trace;
++        dae_resident_core::events::observation::record(&serde_json::json!({
++            "event": "dns_query_completed",
++            "qname": trace.qname,
++            "qtype": trace.qtype,
++            "cache": trace.cache,
++            "request_routing": trace.request_routing,
++            "response_routing": trace.response_routing,
++            "upstream": trace.upstream,
++            "rcode": trace.rcode,
++            "total_ms": trace.total_ms,
++        }));
++    }
+     Ok(result)
  }
-@@ -810,14 +814,24 @@ async fn handle_resident_dns_request_async(
+ 
+@@ -817,6 +831,8 @@ async fn handle_resident_dns_request_async(
      if request.question_count() == 0 {
          return Err("DNS request has no question".to_owned());
      }
--    handle_resident_dns_request_without_preference(
 +    let observed = dae_resident_core::events::observation::interested("dns_query_completed");
 +    let started = std::time::Instant::now();
-+    let response = handle_resident_dns_request_without_preference(
+     let response = handle_resident_dns_request_without_preference(
          plan,
          original_dst,
-         payload,
+@@ -824,11 +840,22 @@ async fn handle_resident_dns_request_async(
          &request,
-         asis_transport,
+         Some(asis_transport),
      )
--    .await
-+    .await;
+-    .await?;
+-    if asis_transport == ResidentDnsAsisTransport::Udp {
+-        return crate::udp_response::fit_udp_response(&request, response);
++    .await
++    .and_then(|response| {
++        if asis_transport == ResidentDnsAsisTransport::Udp {
++            crate::udp_response::fit_udp_response(&request, response)
++        } else {
++            Ok(response)
++        }
++    });
 +    if observed {
 +        if let Some(question) = request.questions().next() {
 +            dae_resident_core::events::observation::record(
 +                &serde_json::json!({"event":"dns_query_completed","qname":question.qname_to_canonical_string().unwrap_or_default(),"qtype":question.qtype(),"original_dst":original_dst.to_string(),"rcode":response.as_ref().ok().and_then(|r|dns_response_rcode(r)),"total_ms":started.elapsed().as_millis() as u64}),
 +            );
 +        }
-+    }
+     }
+-    Ok(response)
 +    response
  }
  
  async fn handle_resident_dns_request_without_preference(
 diff --git a/crates/dae-resident-model/src/model.rs b/crates/dae-resident-model/src/model.rs
-index 9a19152c..dbba3c5b 100644
+index 85ac1e4e..172f24d3 100644
 --- a/crates/dae-resident-model/src/model.rs
 +++ b/crates/dae-resident-model/src/model.rs
-@@ -31,13 +31,53 @@ pub use xhttp::{
+@@ -32,13 +32,53 @@ pub use xhttp::{
      ResidentXhttpPaddingMethod, ResidentXhttpPaddingPlacement, ResidentXhttpSettingsPlan,
      ResidentXhttpUplinkDataPlacement, ResidentXhttpXmuxPlan,
  };
@@ -3224,6 +3367,227 @@ index 9a19152c..dbba3c5b 100644
      }
  }
  
+diff --git a/crates/dae-resident-tcp/src/direct.rs b/crates/dae-resident-tcp/src/direct.rs
+index c7e5d9a7..b7da8b56 100644
+--- a/crates/dae-resident-tcp/src/direct.rs
++++ b/crates/dae-resident-tcp/src/direct.rs
+@@ -12,7 +12,7 @@ pub use dae_resident_transport::{DirectTcpConnection, open_direct_tcp_connection
+ use dae_resident_core::ResidentStopSignal;
+ use dae_resident_core::{ResidentDataplaneMetrics, SharedResidentStopSignal};
+ 
+-use super::relay_raw_tcp_streams_with_buffer_size;
++use super::duplex_relay::relay_raw_tcp_streams_with_accounting;
+ 
+ #[derive(Default, Debug, Eq, PartialEq)]
+ pub struct DirectTcpRelayStats {
+@@ -26,6 +26,27 @@ pub async fn relay_tcp_direct_async(
+     stop: SharedResidentStopSignal,
+     initial_payload: Vec<u8>,
+     metrics: &ResidentDataplaneMetrics,
++) -> Result<DirectTcpRelayStats, String> {
++    relay_tcp_with_accounting(inbound, direct, stop, initial_payload, Some(metrics)).await
++}
++
++/// Direct outbound traffic retains per-connection statistics but is excluded
++/// from the shared userspace proxy traffic totals.
++pub(crate) async fn relay_tcp_unmetered_async(
++    inbound: &mut TokioTcpStream,
++    direct: &mut TokioTcpStream,
++    stop: SharedResidentStopSignal,
++    initial_payload: Vec<u8>,
++) -> Result<DirectTcpRelayStats, String> {
++    relay_tcp_with_accounting(inbound, direct, stop, initial_payload, None).await
++}
++
++async fn relay_tcp_with_accounting(
++    inbound: &mut TokioTcpStream,
++    direct: &mut TokioTcpStream,
++    stop: SharedResidentStopSignal,
++    initial_payload: Vec<u8>,
++    metrics: Option<&ResidentDataplaneMetrics>,
+ ) -> Result<DirectTcpRelayStats, String> {
+     let mut stats = DirectTcpRelayStats::default();
+     if !initial_payload.is_empty() {
+@@ -34,11 +55,13 @@ pub async fn relay_tcp_direct_async(
+             .await
+             .map_err(|err| format!("write sniffed client payload to direct TCP: {err}"))?;
+         stats.client_to_direct += initial_payload.len();
+-        metrics.add_upload(initial_payload.len());
++        if let Some(metrics) = metrics {
++            metrics.add_upload(initial_payload.len());
++        }
+     }
+     drop(initial_payload);
+ 
+-    relay_raw_tcp_streams_with_buffer_size(
++    relay_raw_tcp_streams_with_accounting(
+         inbound,
+         direct,
+         stop,
+@@ -58,6 +81,80 @@ mod tests {
+     use std::thread;
+     use std::time::{Duration, Instant};
+ 
++    // Exercise both users of the shared raw relay with the same metrics.
++    // Only the proxy transport contributes to overview totals.
++    #[tokio::test(flavor = "current_thread")]
++    async fn direct_tcp_accounting_excludes_direct_and_preserves_proxy_totals() {
++        let metrics = ResidentDataplaneMetrics::default();
++        for metered in [true, false] {
++            let (mut inbound, mut client) = tokio_tcp_pair().unwrap();
++            let (mut remote, mut upstream) = tokio_tcp_pair().unwrap();
++            let request = vec![7; 96 * 1024];
++            let response = vec![9; 128 * 1024];
++            let initial = b"sniffed".to_vec();
++            let expected_upload = initial.len() + request.len();
++            let expected_download = response.len();
++            let previous = metrics.traffic_counters();
++            let relay = async {
++                if metered {
++                    relay_tcp_direct_async(
++                        &mut inbound,
++                        &mut remote,
++                        ResidentStopSignal::shared(),
++                        initial.clone(),
++                        &metrics,
++                    )
++                    .await
++                    .unwrap()
++                } else {
++                    relay_tcp_unmetered_async(
++                        &mut inbound,
++                        &mut remote,
++                        ResidentStopSignal::shared(),
++                        initial.clone(),
++                    )
++                    .await
++                    .unwrap()
++                }
++            };
++            let client_io = async {
++                client.write_all(&request).await.unwrap();
++                client.shutdown().await.unwrap();
++                let mut got = Vec::new();
++                client.read_to_end(&mut got).await.unwrap();
++                assert_eq!(got, response);
++            };
++            let upstream_io = async {
++                let mut got = Vec::new();
++                upstream.read_to_end(&mut got).await.unwrap();
++                assert_eq!(&got[..initial.len()], initial.as_slice());
++                assert_eq!(&got[initial.len()..], request.as_slice());
++                upstream.write_all(&response).await.unwrap();
++                upstream.shutdown().await.unwrap();
++            };
++            let (stats, (), ()) = time::timeout(Duration::from_secs(5), async {
++                tokio::join!(relay, client_io, upstream_io)
++            })
++            .await
++            .unwrap();
++            assert_eq!(stats.client_to_direct, expected_upload);
++            assert_eq!(stats.direct_to_client, expected_download);
++            let current = metrics.traffic_counters();
++            let expected = if metered {
++                (expected_upload as u64, expected_download as u64)
++            } else {
++                (0, 0)
++            };
++            assert_eq!(
++                (
++                    current.upload_total - previous.upload_total,
++                    current.download_total - previous.download_total
++                ),
++                expected,
++            );
++        }
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn resident_direct_async_relay_preserves_sniffed_initial_payload() {
+         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+diff --git a/crates/dae-resident-tcp/src/direct_sniffing.rs b/crates/dae-resident-tcp/src/direct_sniffing.rs
+index 72ff01e5..73bf2aae 100644
+--- a/crates/dae-resident-tcp/src/direct_sniffing.rs
++++ b/crates/dae-resident-tcp/src/direct_sniffing.rs
+@@ -9,7 +9,7 @@ pub async fn handle_direct_tcp_connection_async(
+     selection: TcpDirectSelection,
+     stop: SharedResidentStopSignal,
+     mut sniff: TcpSniffReport,
+-    metrics: &ResidentDataplaneMetrics,
++    _metrics: &ResidentDataplaneMetrics,
+ ) -> Result<Value, String> {
+     let direct = open_direct_tcp_connection_async(
+         selection.route.dial_target.clone(),
+@@ -25,8 +25,13 @@ pub async fn handle_direct_tcp_connection_async(
+     let mut direct_stream = TokioTcpStream::from_std(stream)
+         .map_err(|err| format!("adopt async direct TCP stream: {err}"))?;
+     let initial_payload = sniff.take_payload();
+-    let stats =
+-        relay_tcp_direct_async(inbound, &mut direct_stream, stop, initial_payload, metrics).await?;
++    let stats = super::direct::relay_tcp_unmetered_async(
++        inbound,
++        &mut direct_stream,
++        stop,
++        initial_payload,
++    )
++    .await?;
+     Ok(direct_tcp_finished_event(
+         peer,
+         original_dst,
+diff --git a/crates/dae-resident-tcp/src/duplex_relay/raw_tcp.rs b/crates/dae-resident-tcp/src/duplex_relay/raw_tcp.rs
+index cb8a2c53..a902217a 100644
+--- a/crates/dae-resident-tcp/src/duplex_relay/raw_tcp.rs
++++ b/crates/dae-resident-tcp/src/duplex_relay/raw_tcp.rs
+@@ -203,7 +203,7 @@ impl RawTcpRelayDriver {
+         cx: &mut Context<'_>,
+         inbound: &mut TokioTcpStream,
+         direct: &mut TokioTcpStream,
+-        metrics: &ResidentDataplaneMetrics,
++        metrics: Option<&ResidentDataplaneMetrics>,
+     ) -> Poll<Result<bool, String>> {
+         let upload = match self.upload.poll(
+             cx,
+@@ -237,7 +237,9 @@ impl RawTcpRelayDriver {
+                 .stats
+                 .client_to_direct
+                 .saturating_add(upload.completed_bytes);
+-            metrics.add_upload(upload.completed_bytes);
++            if let Some(metrics) = metrics {
++                metrics.add_upload(upload.completed_bytes);
++            }
+         }
+         if let Some(download) = download
+             && download.completed_bytes > 0
+@@ -246,7 +248,9 @@ impl RawTcpRelayDriver {
+                 .stats
+                 .direct_to_client
+                 .saturating_add(download.completed_bytes);
+-            metrics.add_download(download.completed_bytes);
++            if let Some(metrics) = metrics {
++                metrics.add_download(download.completed_bytes);
++            }
+         }
+         if download.is_some_and(|state| state.complete) {
+             return Poll::Ready(Ok(true));
+@@ -286,6 +290,18 @@ pub async fn relay_raw_tcp_streams_with_buffer_size(
+     stats: DirectTcpRelayStats,
+     metrics: &ResidentDataplaneMetrics,
+     buffer_size: usize,
++) -> Result<DirectTcpRelayStats, String> {
++    relay_raw_tcp_streams_with_accounting(inbound, direct, stop, stats, Some(metrics), buffer_size)
++        .await
++}
++
++pub(crate) async fn relay_raw_tcp_streams_with_accounting(
++    inbound: &mut TokioTcpStream,
++    direct: &mut TokioTcpStream,
++    stop: SharedResidentStopSignal,
++    stats: DirectTcpRelayStats,
++    metrics: Option<&ResidentDataplaneMetrics>,
++    buffer_size: usize,
+ ) -> Result<DirectTcpRelayStats, String> {
+     let mut driver = RawTcpRelayDriver::with_buffer_size(stats, buffer_size);
+     let mut stop_listener = stop.listener();
 diff --git a/crates/dae-routing/src/userspace/matcher.rs b/crates/dae-routing/src/userspace/matcher.rs
 index 602182ab..5533cfcf 100644
 --- a/crates/dae-routing/src/userspace/matcher.rs
@@ -3286,3 +3650,29 @@ index a4d9c0e0..c161cc3a 100644
  
                  assert_eq!(outbound.to_string(), query["want"].as_str().unwrap());
              }
+diff --git a/vendor/boring-sys/build/main.rs b/vendor/boring-sys/build/main.rs
+index 0ee7ae32..00a93144 100644
+--- a/vendor/boring-sys/build/main.rs
++++ b/vendor/boring-sys/build/main.rs
+@@ -285,6 +285,12 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
+     let src_path = get_boringssl_source_path(config);
+     let mut boringssl_cmake = cmake::Config::new(src_path);
+ 
++    if config.target_os == "android" {
++        // The embedded build only needs ssl and crypto. The benchmark
++        // configuration tries to run regex probes on the Android target.
++        boringssl_cmake.define("BUILD_TESTING", "OFF");
++    }
++
+     if config.env.cmake_toolchain_file.is_some() {
+         return boringssl_cmake;
+     }
+@@ -305,7 +311,7 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
+         return boringssl_cmake;
+     }
+ 
+-    if should_use_cmake_cross_compilation(config) {
++    if config.target_os != "android" && should_use_cmake_cross_compilation(config) {
+         boringssl_cmake
+             .define("CMAKE_CROSSCOMPILING", "true")
+             .define("CMAKE_C_COMPILER_TARGET", &config.target)
