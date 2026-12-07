@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::tls_download::{TlsDownloadBuffer, tls_download_buffer_limit};
 
 pub async fn relay_tcp_over_vless_tls_plain_duplex(
     inbound: &mut (impl AsyncRead + AsyncWrite + Unpin + Send),
@@ -31,12 +32,12 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
     let upload = async move {
         let mut inbound_read = inbound_read;
         let mut client_write = client_write;
-        let mut buffer = [0_u8; 16 * 1024];
+        let mut buffer = dae_resident_transport::RelayReadBuffer::new(16 * 1024);
         let mut pending_flush_bytes = 0_usize;
         let mut pending_flush_deadline = None;
         loop {
             tokio::select! {
-                read = inbound_read.read(&mut buffer) => {
+                read = buffer.read(&mut inbound_read) => {
                     let read = match read {
                         Ok(0) => {
                             flush_tls_plain_write_half(
@@ -60,7 +61,7 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
                         Err(err) => return Err(format!("read inbound TCP: {err}")),
                     };
                     client_write
-                        .write_all(&buffer[..read])
+                        .write_all(buffer.bytes(read))
                         .await
                         .map_err(|err| format!("write client payload to proxy TLS: {err}"))?;
                     note_pending_tls_plain_flush(
@@ -94,7 +95,7 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
         let mut inbound_write = inbound_write;
         let mut client_read = client_read;
         let mut stripper = VlessResponseStripper::default();
-        let mut buffer = [0_u8; 16 * 1024];
+        let mut buffer = TlsDownloadBuffer::new(tls_download_buffer_limit());
         if !response_prefix.is_empty() {
             let payload = stripper.consume(&response_prefix)?;
             download_header_state.store(stripper.done, Ordering::Release);
@@ -108,12 +109,12 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
             }
         }
         loop {
-            let read = match client_read.read(&mut buffer).await {
-                Ok(0) => {
+            let batch = match buffer.read(&mut client_read).await {
+                Ok([]) => {
                     let _ = inbound_write.shutdown().await;
                     return Ok(());
                 }
-                Ok(read) => read,
+                Ok(batch) => batch,
                 Err(err) => {
                     let snapshot = download_progress.snapshot();
                     let current = RelayStats {
@@ -129,7 +130,8 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
                     return Err(format!("read VLESS TLS plaintext: {err}"));
                 }
             };
-            let payload = stripper.consume(&buffer[..read])?;
+            let read = batch.len();
+            let payload = stripper.consume(batch)?;
             download_header_state.store(stripper.done, Ordering::Release);
             if !payload.is_empty() {
                 inbound_write
@@ -139,6 +141,7 @@ pub async fn relay_tcp_over_vless_tls_plain_duplex(
                 download_progress.record_download(payload.len());
                 metrics.add_download(payload.len());
             }
+            buffer.grow_after_write(read);
         }
     };
 

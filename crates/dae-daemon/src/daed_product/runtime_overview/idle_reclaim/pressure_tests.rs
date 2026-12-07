@@ -1,6 +1,27 @@
 use super::*;
 
-static PRESSURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[test]
+fn a_zero_limit_with_nonzero_usage_is_an_emergency() {
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
+    for (current, level) in [
+        (0, CgroupReclaimPressureLevel::Normal),
+        (4_096, CgroupReclaimPressureLevel::Emergency),
+    ] {
+        let snapshot = json!({
+            "available": true,
+            "currentBytes": current,
+            "highBytes": 0,
+            "maxBytes": 8_192
+        });
+        assert_eq!(
+            cgroup_reclaim_pressure_from_snapshot(&snapshot, false).level,
+            level
+        );
+        assert_eq!(resident_pressure_from_snapshot(&snapshot), current != 0);
+    }
+}
 
 #[test]
 fn resident_pressure_uses_finite_cgroup_limit_and_recovers_without_a_purge() {
@@ -21,7 +42,9 @@ fn resident_pressure_uses_finite_cgroup_limit_and_recovers_without_a_purge() {
 
 #[test]
 fn cgroup_pressure_uses_finite_high_before_max() {
-    let _guard = PRESSURE_TEST_LOCK.lock().unwrap();
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let pressure = cgroup_reclaim_pressure_from_snapshot(
         &json!({
             "available": true,
@@ -38,7 +61,9 @@ fn cgroup_pressure_uses_finite_high_before_max() {
 
 #[test]
 fn cgroup_pressure_uses_lower_finite_max_when_high_is_larger() {
-    let _guard = PRESSURE_TEST_LOCK.lock().unwrap();
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let pressure = cgroup_reclaim_pressure_from_snapshot(
         &json!({
             "available": true,
@@ -56,7 +81,9 @@ fn cgroup_pressure_uses_lower_finite_max_when_high_is_larger() {
 
 #[test]
 fn cgroup_pressure_detects_new_high_event_without_near_limit_usage() {
-    let _guard = PRESSURE_TEST_LOCK.lock().unwrap();
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let state_lock =
         ALLOCATOR_IDLE_RECLAIM_STATE.get_or_init(|| Mutex::new(default_idle_reclaim_state()));
     state_lock.lock().unwrap().last_cgroup_high_events = Some(4);
@@ -76,7 +103,9 @@ fn cgroup_pressure_detects_new_high_event_without_near_limit_usage() {
 
 #[test]
 fn cgroup_high_event_stays_latched_until_allocator_decision() {
-    let _guard = PRESSURE_TEST_LOCK.lock().unwrap();
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let state_lock =
         ALLOCATOR_IDLE_RECLAIM_STATE.get_or_init(|| Mutex::new(default_idle_reclaim_state()));
     {

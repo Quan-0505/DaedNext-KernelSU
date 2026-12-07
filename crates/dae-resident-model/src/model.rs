@@ -1,5 +1,6 @@
 use super::*;
 use crate::executable_graph::ResidentExecutableGraphDescriptor;
+use dae_outbound_core::vless::mux::VlessMuxOptions;
 
 mod binding;
 mod execution;
@@ -127,6 +128,8 @@ pub struct ResidentProxyPlan {
     pub xhttp_mode: ResidentXhttpMode,
     pub xhttp_settings: ResidentXhttpSettingsPlan,
     pub xhttp_xmux: Option<ResidentXhttpXmuxPlan>,
+    pub vless_mux: Option<VlessMuxOptions>,
+    pub vless_hysteria: Option<ResidentVlessHysteriaPlan>,
     pub tls: String,
     pub allow_insecure: bool,
     pub tls_fragment: Option<TlsFragmentOptions>,
@@ -140,7 +143,37 @@ pub struct ResidentProxyPlan {
     pub mptcp: bool,
 }
 
+#[derive(Clone)]
+pub struct ResidentVlessHysteriaPlan {
+    pub auth: String,
+    pub tls: dae_outbound_core::hysteria2::Hysteria2TlsIdentity,
+}
+
+impl std::fmt::Debug for ResidentVlessHysteriaPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentVlessHysteriaPlan")
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ResidentProxyPlan {
+    pub fn vless_tcp_mux_enabled(&self) -> bool {
+        self.net != "xhttp"
+            && matches!(
+                self.handler,
+                ResidentProxyProtocolPlan::VlessMuxTcpTls { .. }
+            )
+            && self.vless_mux.unwrap_or_default().tcp_enabled()
+    }
+
+    pub fn vless_xudp_enabled(&self) -> bool {
+        self.vless_mux
+            .unwrap_or_default()
+            .xudp_enabled(self.vless_tcp_mux_enabled())
+    }
+
     pub fn executor_contract(&self) -> ResidentProtocolExecutorContract {
         self.execution_plan().executor_contract()
     }
@@ -196,8 +229,7 @@ impl ResidentProxyPlan {
                 execution.wrapper,
                 ResidentStreamWrapperPlan::Grpc | ResidentStreamWrapperPlan::H2
             ))
-            || (execution.protocol == ResidentProtocolShape::VmessAead
-                && execution.security == ResidentSecurityUnderlayPlan::None
+            || (execution.security == ResidentSecurityUnderlayPlan::None
                 && execution.wrapper == ResidentStreamWrapperPlan::Grpc)
     }
 
@@ -208,9 +240,23 @@ impl ResidentProxyPlan {
 
     pub fn requires_vless_mux_owner(&self) -> bool {
         let execution = self.execution_plan();
-        execution.protocol == ResidentProtocolShape::VlessMux
-            && execution.security.is_tls_stream()
-            && execution.wrapper == ResidentStreamWrapperPlan::Mux
+        self.requires_vless_xudp_owner()
+            || (execution.protocol == ResidentProtocolShape::VlessMux
+                && execution.wrapper == ResidentStreamWrapperPlan::Mux)
+    }
+
+    pub fn requires_vless_xudp_owner(&self) -> bool {
+        let Some(mux) = self.vless_mux else {
+            return false;
+        };
+        match self.execution_plan().udp {
+            ResidentUdpExecutorFactory::VlessMuxXudp => {
+                mux.xudp_limit().is_some()
+                    || (mux.xudp_concurrency == Some(0) && self.net == "tcp" && mux.tcp_enabled())
+            }
+            ResidentUdpExecutorFactory::VlessVisionXudp => mux.xudp_limit().is_some(),
+            _ => false,
+        }
     }
 
     pub fn compact_allocations(&mut self) {

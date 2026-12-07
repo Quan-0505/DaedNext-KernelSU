@@ -1,4 +1,5 @@
 use super::*;
+use std::io;
 use std::sync::OnceLock;
 
 #[path = "auto/cgroup.rs"]
@@ -7,6 +8,65 @@ use self::cgroup::*;
 #[path = "auto/host.rs"]
 mod host;
 use self::host::*;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TcpAdmissionMemoryPressure {
+    Clear,
+    #[default]
+    Hold,
+    Pause,
+}
+
+impl TcpAdmissionMemoryPressure {
+    fn from_available(available: u64, capacity: u64) -> Self {
+        let pause_at = (capacity / 5).min(GIBIBYTE);
+        let resume_at = (capacity / 4).min(5 * GIBIBYTE / 4);
+        if available <= pause_at {
+            Self::Pause
+        } else if available >= resume_at {
+            Self::Clear
+        } else {
+            Self::Hold
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResidentMemoryHeadroom {
+    pub udp_available_bytes: Option<u64>,
+    pub udp_cgroup_pressure: Option<bool>,
+    pub tcp_pressure: TcpAdmissionMemoryPressure,
+    pub tcp_complete: bool,
+}
+
+impl ResidentMemoryHeadroom {
+    pub fn sample() -> Self {
+        read_host_memory_headroom()
+            .unwrap_or_default()
+            .with_cgroup(process_cgroup_memory_path())
+    }
+
+    fn with_cgroup(mut self, result: io::Result<MemoryCgroupAvailability>) -> Self {
+        self.udp_cgroup_pressure = Some(false);
+        match result {
+            Ok(MemoryCgroupAvailability::Mounted(group)) => group.sample_headroom(&mut self),
+            Ok(MemoryCgroupAvailability::HostOnly) => {}
+            // Preserve the existing UDP profile fallback when cgroup files are absent.
+            Ok(MemoryCgroupAvailability::UnavailableAtRoot) => self.udp_available_bytes = None,
+            Err(_) => self.mark_incomplete(),
+        }
+        self
+    }
+
+    fn mark_incomplete(&mut self) {
+        self.udp_available_bytes = None;
+        if self.udp_cgroup_pressure != Some(true) {
+            self.udp_cgroup_pressure = None;
+        }
+        self.tcp_complete = false;
+        self.tcp_pressure = self.tcp_pressure.max(TcpAdmissionMemoryPressure::Hold);
+    }
+}
 #[cfg(test)]
 #[path = "auto/tests.rs"]
 mod tests;

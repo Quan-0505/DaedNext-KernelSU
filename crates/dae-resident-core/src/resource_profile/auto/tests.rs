@@ -54,27 +54,91 @@ fn parses_host_memtotal_without_using_available_memory() {
 }
 
 #[test]
+fn small_host_only_headroom_uses_proportional_tcp_thresholds() {
+    use TcpAdmissionMemoryPressure::{Clear, Hold, Pause};
+
+    let host_only = resolve_process_memory_cgroup("", "").unwrap();
+    assert_eq!(host_only, MemoryCgroupAvailability::HostOnly);
+    let unmounted = resolve_process_memory_cgroup("0::/\n", "").unwrap();
+    assert_eq!(unmounted, MemoryCgroupAvailability::UnavailableAtRoot);
+    assert!(resolve_process_memory_cgroup("0::/limited\n", "").is_err());
+    for (available, pressure) in [(6553, Pause), (6554, Hold), (8192, Clear)] {
+        let meminfo = format!("MemTotal: 32768 kB\nMemAvailable: {available} kB\n");
+        let sample = parse_host_memory_headroom(&meminfo).unwrap();
+        assert_eq!(sample.tcp_pressure, pressure);
+        assert_eq!(sample.udp_available_bytes, Some((available - 4096) * 1024));
+        let sample = sample.with_cgroup(Ok(MemoryCgroupAvailability::UnavailableAtRoot));
+        assert_eq!(sample.tcp_pressure, pressure);
+        assert!(sample.tcp_complete);
+        assert_eq!(sample.udp_available_bytes, None);
+    }
+    assert!(parse_host_memory_headroom("MemTotal: 32768 kB\n").is_err());
+    assert_eq!(
+        TcpAdmissionMemoryPressure::from_available(GIBIBYTE, 32 * GIBIBYTE),
+        Pause
+    );
+    assert_eq!(
+        TcpAdmissionMemoryPressure::from_available(5 * GIBIBYTE / 4, 32 * GIBIBYTE),
+        Clear
+    );
+}
+
+#[test]
+fn udp_host_reserve_scales_with_memory_and_saturates_at_one_gibibyte() {
+    for (total, available, headroom) in [
+        (107_940, 42_416, 42_416 - 107_940 / 8),
+        (107_940, 13_000, 0),
+        (524_288, 131_072, 65_536),
+        (16 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024),
+    ] {
+        let meminfo = format!("MemTotal: {total} kB\nMemAvailable: {available} kB\n");
+        let sample = parse_host_memory_headroom(&meminfo).unwrap();
+        // The byte-level reservation may include a fraction of a KiB.
+        assert_eq!(sample.udp_available_bytes.unwrap().div_ceil(1024), headroom);
+    }
+}
+
+#[test]
 fn resolves_v2_and_v1_memory_limit_paths() {
     let v2_cgroup = "0::/system.slice/daed.service\n";
     let v2_mount = "36 25 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
     assert_eq!(
         resolve_memory_limit_path(v2_cgroup, v2_mount),
-        Some((
-            PathBuf::from("/sys/fs/cgroup/system.slice/daed.service"),
-            "cgroup-v2-memory.max",
-            "memory.max",
-        ))
+        Some(ProcessMemoryCgroup {
+            path: PathBuf::from("/sys/fs/cgroup/system.slice/daed.service"),
+            mount: PathBuf::from("/sys/fs/cgroup"),
+            source: "cgroup-v2-memory.max",
+            limit_file: "memory.max",
+        })
     );
 
-    let v1_cgroup = "5:cpu:/slice\n7:memory:/limited/daed\n";
-    let v1_mount = "41 25 0:37 /limited /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+    let v1_cgroup = "5:cpu:/slice\n7:memory:/limited/daed\n0::/ignored\n";
+    let v1_mount = format!(
+        "{v2_mount}41 25 0:37 /limited /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n"
+    );
     assert_eq!(
-        resolve_memory_limit_path(v1_cgroup, v1_mount),
-        Some((
-            PathBuf::from("/sys/fs/cgroup/memory/daed"),
-            "cgroup-v1-memory.limit_in_bytes",
-            "memory.limit_in_bytes",
-        ))
+        resolve_memory_limit_path(v1_cgroup, &v1_mount),
+        Some(ProcessMemoryCgroup {
+            path: PathBuf::from("/sys/fs/cgroup/memory/daed"),
+            mount: PathBuf::from("/sys/fs/cgroup/memory"),
+            source: "cgroup-v1-memory.limit_in_bytes",
+            limit_file: "memory.limit_in_bytes",
+        })
+    );
+}
+
+#[test]
+fn cgroup_mount_resolution_prefers_visible_ancestors() {
+    let bind = "40 25 0:31 /slice/owner /owner rw - cgroup2 cgroup rw\n";
+    let full = "36 25 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+    let group = resolve_memory_limit_path("0::/slice/owner\n", &format!("{bind}{full}")).unwrap();
+    assert_eq!(group.path, PathBuf::from("/sys/fs/cgroup/slice/owner"));
+    assert_eq!(group.mount, PathBuf::from("/sys/fs/cgroup"));
+    assert!(resolve_process_memory_cgroup("0::/unrelated\n", bind).is_err());
+    assert!(resolve_process_memory_cgroup("0::/../slice\n", full).is_err());
+    assert_eq!(
+        resolve_memory_limit_path("0::/\n", bind).unwrap().path,
+        PathBuf::from("/owner")
     );
 }
 
@@ -93,4 +157,62 @@ fn parses_cgroup_limits_and_unlimited_values() {
         .unwrap(),
         None
     );
+}
+
+#[test]
+fn memory_headroom_uses_ancestor_limit_and_usage() {
+    use TcpAdmissionMemoryPressure::{Clear, Hold, Pause};
+
+    let root =
+        std::env::temp_dir().join(format!("resident-memory-headroom-{}", std::process::id()));
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    for (path, max, high, used) in [(&root, "1000", "max", "800"), (&child, "max", "max", "400")] {
+        std::fs::write(path.join("memory.max"), max).unwrap();
+        std::fs::write(path.join("memory.high"), high).unwrap();
+        std::fs::write(path.join("memory.current"), used).unwrap();
+    }
+    let mut group = ProcessMemoryCgroup {
+        path: child.clone(),
+        mount: root.clone(),
+        source: "test",
+        limit_file: "memory.max",
+    };
+    let sample = |group: &ProcessMemoryCgroup| {
+        let mut sample = ResidentMemoryHeadroom {
+            udp_available_bytes: Some(5000),
+            udp_cgroup_pressure: Some(false),
+            tcp_pressure: Clear,
+            tcp_complete: true,
+        };
+        group.sample_headroom(&mut sample);
+        assert_eq!(sample.tcp_complete, sample.udp_available_bytes.is_some());
+        (
+            sample.udp_available_bytes,
+            sample.udp_cgroup_pressure,
+            sample.tcp_pressure,
+        )
+    };
+    assert_eq!(sample(&group), (Some(75), Some(false), Pause));
+    std::fs::write(root.join("memory.high"), "820").unwrap();
+    assert_eq!(sample(&group), (Some(0), Some(true), Pause));
+    std::fs::write(root.join("memory.current"), "640").unwrap();
+    assert_eq!(sample(&group), (Some(155), Some(false), Hold));
+    std::fs::write(root.join("memory.current"), "600").unwrap();
+    assert_eq!(sample(&group), (Some(195), Some(false), Clear));
+    std::fs::write(child.join("memory.max"), "invalid").unwrap();
+    assert_eq!(sample(&group), (None, None, Hold));
+    std::fs::write(root.join("memory.current"), "800").unwrap();
+    assert_eq!(sample(&group), (None, Some(true), Pause));
+
+    group.limit_file = "memory.limit_in_bytes";
+    std::fs::write(
+        child.join(group.limit_file),
+        CGROUP_V1_UNLIMITED_THRESHOLD.to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join(group.limit_file), "1000").unwrap();
+    std::fs::write(root.join("memory.usage_in_bytes"), "800").unwrap();
+    assert_eq!(sample(&group), (Some(75), Some(false), Pause));
+    std::fs::remove_dir_all(root).unwrap();
 }

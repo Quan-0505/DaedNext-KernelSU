@@ -144,6 +144,31 @@ fn runtime_generation_prepare_faults_leave_running_generation_untouched() {
 }
 
 #[test]
+fn runtime_generation_activation_rejects_a_snapshot_after_stop() {
+    with_product_runtime_fake_start_override(true, || {
+        let fixture = CommittedRuntimeFixture::new("stale-activation-snapshot");
+        let prepared = fixture.prepare_changed_generation();
+        let snapshot = fixture
+            .runtime
+            .snapshot_for_apply(&prepared.runtime_candidate)
+            .unwrap();
+        fixture.runtime.stop_and_wait_for_cleanup("test").unwrap();
+        let result = fixture.runtime.reload_prepared_with_config_content(
+            prepared.runtime_candidate,
+            Some(prepared.plan.content),
+            "stale-activation-snapshot",
+            &[],
+            Some(&snapshot),
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("runtime changed between reload snapshot and activation")
+        );
+        assert!(!fixture.runtime.is_running());
+    });
+}
+
+#[test]
 fn runtime_generation_activation_fault_does_not_replace_running_generation() {
     with_product_runtime_fake_start_override(true, || {
         let fixture = CommittedRuntimeFixture::new("activation-fault");
@@ -420,6 +445,54 @@ fn ordinary_unchanged_reload_coalesces_without_waiting() {
             runtime.summary()["applyCoordinator"]["coalescedCount"],
             json!(1)
         );
+    });
+}
+
+#[test]
+fn metadata_commit_failure_restores_config_without_replacing_runtime() {
+    with_product_runtime_fake_start_override(true, || {
+        let fixture = CommittedRuntimeFixture::new("metadata-rollback");
+        let active = fixture.runtime.current_config().unwrap();
+        let before = fixture.runtime.summary();
+        fixture
+            .product
+            .connection()
+            .execute(
+                "UPDATE configs SET global = 'global { log_level: debug }', version = version + 1
+             WHERE selected = 1",
+                [],
+            )
+            .unwrap();
+        let prepared = prepare_runtime_reload_config(fixture.product.state()).unwrap();
+        let mut checkpoints = RuntimeFaultFixture::default();
+        checkpoints.fail_next(RuntimeFaultPoint::CommitPostStart);
+        let error = apply_runtime_generation(
+            &fixture.runtime,
+            fixture.product.state(),
+            Some(&fixture.config_dir),
+            "metadata-rollback",
+            prepared,
+            &[],
+            &mut checkpoints,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("rollback restored previous runtime generation"),
+            "{error}"
+        );
+        assert!(Arc::ptr_eq(
+            &active,
+            &fixture.runtime.current_config().unwrap()
+        ));
+        assert_eq!(
+            fixture.runtime.summary()["runtimeStartedAt"],
+            before["runtimeStartedAt"]
+        );
+        assert_eq!(
+            fixture.runtime.summary()["reloadCount"],
+            before["reloadCount"]
+        );
+        fixture.assert_previous_generation_is_intact();
     });
 }
 

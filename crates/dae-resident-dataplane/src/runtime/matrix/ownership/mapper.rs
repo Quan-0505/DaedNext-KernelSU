@@ -75,14 +75,7 @@ fn materialized_runtime_ownership_result(
 fn profile_for_shape(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfile> {
     match shape.protocol {
         Protocol::VlessStandard => vless_standard_profile(shape),
-        Protocol::VlessVision => exact_profile(
-            shape,
-            STANDARD_OR_REALITY_SECURITY,
-            WrapperDimension::None,
-            UdpDimension::VlessVision,
-            FLOW_STREAM_PACKET_OWNERSHIP,
-        )
-        .or_else(|| {
+        Protocol::VlessVision => vless_vision_profile(shape).or_else(|| {
             exact_profile(
                 shape,
                 STANDARD_OR_REALITY_SECURITY,
@@ -91,13 +84,7 @@ fn profile_for_shape(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfi
                 FLOW_STREAM_POLICY_CLOSED_OWNERSHIP,
             )
         }),
-        Protocol::VlessMux => exact_profile(
-            shape,
-            STANDARD_TLS_SECURITY,
-            WrapperDimension::Mux,
-            UdpDimension::PolicyClosed(PolicyClosedDimension::VlessMux),
-            GENERATION_OWNED_VLESS_MUX_OWNERSHIP,
-        ),
+        Protocol::VlessMux => vless_mux_profile(shape),
         Protocol::Socks5 => exact_profile(
             shape,
             &[SecurityDimension::None],
@@ -198,6 +185,80 @@ fn profile_for_shape(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfi
     }
 }
 
+fn vless_vision_profile(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfile> {
+    use SecurityDimension as Security;
+    use WrapperDimension as Wrapper;
+
+    if shape.udp != UdpDimension::VlessVision {
+        return None;
+    }
+    let stream_security =
+        shape.security == Security::None || is_standard_or_reality_security(shape.security);
+    match shape.wrapper {
+        Wrapper::None | Wrapper::WebSocket | Wrapper::HttpUpgrade if stream_security => {
+            Some(FLOW_STREAM_PACKET_OWNERSHIP)
+        }
+        Wrapper::Grpc if stream_security => Some(GENERATION_OWNED_H2_PACKET_OWNERSHIP),
+        Wrapper::XhttpH1
+            if shape.security == Security::None || is_standard_tls_security(shape.security) =>
+        {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        Wrapper::XhttpH2 if is_standard_or_reality_security(shape.security) => {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        Wrapper::XhttpH3 if shape.security == Security::QuicTls => {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        _ => None,
+    }
+}
+
+fn vless_mux_profile(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfile> {
+    use SecurityDimension as Security;
+    use WrapperDimension as Wrapper;
+
+    match shape.wrapper {
+        Wrapper::Mux
+            if is_vless_stream_security(shape.security)
+                && matches!(
+                    shape.udp,
+                    UdpDimension::VlessMuxXudp
+                        | UdpDimension::Vless(
+                            StreamPacketDimension::PlainTcp | StreamPacketDimension::TlsTcp
+                        )
+                ) =>
+        {
+            Some(GENERATION_OWNED_VLESS_MUX_OWNERSHIP)
+        }
+        Wrapper::None
+            if is_vless_stream_security(shape.security)
+                && shape.udp == UdpDimension::VlessMuxXudp =>
+        {
+            Some(FLOW_STREAM_PACKET_OWNERSHIP)
+        }
+        Wrapper::XhttpH1
+            if shape.udp == UdpDimension::VlessMuxXudp
+                && (shape.security == Security::None
+                    || is_standard_tls_security(shape.security)) =>
+        {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        Wrapper::XhttpH2
+            if shape.udp == UdpDimension::VlessMuxXudp
+                && is_standard_or_reality_security(shape.security) =>
+        {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        Wrapper::XhttpH3
+            if shape.udp == UdpDimension::VlessMuxXudp && shape.security == Security::QuicTls =>
+        {
+            Some(GENERATION_OWNED_XHTTP_OWNERSHIP)
+        }
+        _ => vless_standard_profile(shape),
+    }
+}
+
 fn vless_standard_profile(shape: TypedOwnershipShape) -> Option<RuntimeOwnershipProfile> {
     use SecurityDimension::None as NoSecurity;
     use StreamPacketDimension as Stream;
@@ -205,6 +266,12 @@ fn vless_standard_profile(shape: TypedOwnershipShape) -> Option<RuntimeOwnership
     use WrapperDimension as Wrapper;
 
     match (shape.security, shape.wrapper, shape.udp) {
+        (SecurityDimension::QuicTls, Wrapper::QuicStream, Vless(Stream::TlsTcp)) => {
+            Some(FLOW_STREAM_PACKET_OWNERSHIP)
+        }
+        (security, Wrapper::Mkcp, Vless(Stream::TlsTcp)) if is_vless_stream_security(security) => {
+            Some(FLOW_STREAM_PACKET_OWNERSHIP)
+        }
         (NoSecurity, Wrapper::None, Vless(Stream::PlainTcp)) => Some(FLOW_STREAM_PACKET_OWNERSHIP),
         (security, Wrapper::None, Vless(Stream::TlsTcp))
         | (security, Wrapper::WebSocket, Vless(Stream::WebSocketTls))

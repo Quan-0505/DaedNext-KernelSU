@@ -39,7 +39,7 @@ pub(crate) fn runtime_reload_dry_preview_writes_unified_reload_logs() {
         control_runtime: product_test_control_runtime(),
     };
     set_metadata(&state, "runtime_log_level", "info").unwrap();
-    let request = HttpRequest {
+    let mut request = HttpRequest {
         method: "POST".to_owned(),
         path: "/api/runtime/reload".to_owned(),
         query: HashMap::new(),
@@ -47,6 +47,12 @@ pub(crate) fn runtime_reload_dry_preview_writes_unified_reload_logs() {
         body: br#"{"dry":true}"#.to_vec(),
     };
 
+    for body in [r#"{"dry":"true"}"#, r#"{"dry":"#, "null"] {
+        request.body = body.as_bytes().to_vec();
+        assert_eq!(api_runtime_reload(&app, &request).status, 400);
+        assert!(!app.runtime.is_running());
+    }
+    request.body = br#"{"dry":true}"#.to_vec();
     let response = api_runtime_reload(&app, &request);
     assert_eq!(
         response.status,
@@ -812,6 +818,9 @@ pub(crate) fn runtime_overview_reports_process_metrics_and_stream_retry_delta() 
 
 #[test]
 pub(crate) fn runtime_reclaim_tracks_single_completed_reload_reason() {
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let before = allocator_reclaim_snapshot_json();
     let before_total = before["total"].as_u64().unwrap_or(0);
     let before_reload_completed = before["reasons"]["reload_completed"].as_u64().unwrap_or(0);
@@ -864,6 +873,9 @@ pub(crate) fn runtime_reclaim_tracks_single_completed_reload_reason() {
 
 #[test]
 pub(crate) fn runtime_prepare_failure_preserves_active_runtime_without_cleanup_reclaim() {
+    if !crate::tests::in_isolated_process() {
+        return;
+    }
     let manager = ProductRuntimeManager::new();
     {
         let mut inner = manager.inner().lock().unwrap();

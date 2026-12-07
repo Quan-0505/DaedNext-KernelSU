@@ -28,7 +28,7 @@ fn admitted_policy_closed_plans_keep_their_explicit_tcp_owner() {
     }
 
     let mux = build_proxy(vless_mux_link().export_url()).unwrap();
-    assert!(mux.execution_plan().udp.policy_closed());
+    assert!(!mux.execution_plan().udp.policy_closed());
     assert_eq!(
         materialized_runtime_ownership(mux.execution_plan()),
         GENERATION_OWNED_VLESS_MUX_OWNERSHIP
@@ -93,11 +93,11 @@ fn source_admission_rejects_factory_only_or_invalid_security_tuples() {
     for (link, expected) in [
         (
             vless_link("websocket", "none", "", "/ws").export_url(),
-            "security=none currently admits native tcp",
+            "security=none requires native tcp or encrypted",
         ),
         (
             vless_link("httpupgrade", "none", "", "/upgrade").export_url(),
-            "security=none currently admits native tcp",
+            "security=none requires native tcp or encrypted",
         ),
         (
             vless_link("h2", "reality", "h2", "/h2").export_url(),
@@ -214,6 +214,8 @@ fn vless_link(net: &str, security: &str, alpn: &str, path: &str) -> VLESSLink {
         ech: None,
         mldsa65_verify: None,
         mux: false,
+        mux_options: Default::default(),
+        hysteria_auth: String::new(),
         encryption: String::new(),
         protocol: "vless".to_owned(),
     }

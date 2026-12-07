@@ -121,10 +121,16 @@ impl ResidentProtocolShape {
                 ResidentStreamWrapperPlan::H2 => "resident-vless-h2-stream",
                 ResidentStreamWrapperPlan::Meek => "resident-vless-meek-stream",
                 ResidentStreamWrapperPlan::Xhttp(_) => "resident-vless-xhttp-stream",
+                ResidentStreamWrapperPlan::QuicStream => "resident-vless-hysteria-stream",
+                ResidentStreamWrapperPlan::Mkcp => "resident-vless-mkcp-stream",
                 _ => "resident-vless-tcp-stream",
             },
             Self::VlessVision => "resident-vless-vision-tcp",
-            Self::VlessMux => "resident-vless-mux-tcp",
+            Self::VlessMux if matches!(wrapper, ResidentStreamWrapperPlan::Xhttp(_)) => {
+                "resident-vless-xhttp-stream"
+            }
+            Self::VlessMux if wrapper == ResidentStreamWrapperPlan::Mux => "resident-vless-mux-tcp",
+            Self::VlessMux => "resident-vless-tcp-stream",
             Self::Socks5 => "resident-socks5-connect",
             Self::HttpProxy => "resident-http-connect",
             Self::ShadowsocksAead => "resident-shadowsocks-aead-stream",

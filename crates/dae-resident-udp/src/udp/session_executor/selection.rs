@@ -108,9 +108,20 @@ impl UdpSessionExecutor {
                 ResidentUdpExecutorFactory::VlessVisionXudp,
             ) => Self::VlessVision(VlessXudpStreamSession::default()),
             (
-                ResidentProxyProtocolPlan::VlessVisionTcpTls { .. },
+                ResidentProxyProtocolPlan::VlessMuxTcpTls { .. },
+                ResidentUdpExecutorFactory::VlessMuxXudp,
+            ) => Self::VlessVision(VlessXudpStreamSession::without_vision()),
+            (
+                ResidentProxyProtocolPlan::VlessVisionTcpTls { .. }
+                | ResidentProxyProtocolPlan::VlessMuxTcpTls { .. },
                 ResidentUdpExecutorFactory::VlessStandard(transport),
-            ) => Self::new_vless_standard(transport),
+            ) => {
+                let mut executor = Self::new_vless_standard(transport);
+                if let Self::VlessStandard(session) = &mut executor {
+                    session.set_hysteria_owner(owner_registry);
+                }
+                executor
+            }
             (
                 ResidentProxyProtocolPlan::TrojanTcpTls { password },
                 ResidentUdpExecutorFactory::Trojan(transport),
@@ -157,7 +168,7 @@ impl UdpSessionExecutor {
         }
     }
 
-    fn new_vless_standard(transport: ResidentStreamPacketTransport) -> Self {
+    pub(super) fn new_vless_standard(transport: ResidentStreamPacketTransport) -> Self {
         let session = match transport {
             ResidentStreamPacketTransport::PlainTcp => VlessStandardUdpOverStreamSession::plain(),
             ResidentStreamPacketTransport::TlsTcp => VlessStandardUdpOverStreamSession::tls(),

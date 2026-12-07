@@ -1,4 +1,5 @@
 use dae_outbound_core::tls_options::parse_allow_insecure;
+use dae_outbound_core::vless::mux::{VlessMuxOptions, VlessUdp443Policy};
 use serde_json::Value;
 use url::Url;
 
@@ -36,6 +37,8 @@ pub struct VLESSLink {
     pub ech: Option<EchConfigList>,
     pub mldsa65_verify: Option<Mldsa65VerifyKey>,
     pub mux: bool,
+    pub mux_options: VlessMuxOptions,
+    pub hysteria_auth: String,
     /// Xray VLESS Encryption account string.  `none`/empty keeps the
     /// legacy unencrypted VLESS record path; any other value is parsed and
     /// validated by the resident builder before a connection is published.
@@ -61,7 +64,7 @@ impl VLESSLink {
                 .to_owned(),
             port: url.port().map(|port| port.to_string()).unwrap_or_default(),
             id: url.username().to_owned(),
-            net: query_value(&query, "type").unwrap_or_default(),
+            net: canonical_transport(query_value(&query, "type").unwrap_or_default()),
             r#type: query_value(&query, "headerType").unwrap_or_default(),
             host: query_value(&query, "host").unwrap_or_default(),
             sni: query_value(&query, "sni").unwrap_or_default(),
@@ -86,12 +89,11 @@ impl VLESSLink {
             )
             .map_err(|err| OutboundError::BadVless(err.to_string()))?,
             mux: parse_mux_enabled(&query),
+            mux_options: parse_mux_options(&query)?,
+            hysteria_auth: query_value(&query, "auth").unwrap_or_default(),
             encryption: query_value(&query, "encryption").unwrap_or_default(),
             protocol: "vless".to_owned(),
         };
-        if parsed.net.is_empty() {
-            parsed.net = "tcp".to_owned();
-        }
         if parsed.net == "grpc" {
             parsed.path = query_value(&query, "serviceName").unwrap_or_default();
             parsed.grpc_mode =
@@ -111,8 +113,21 @@ impl VLESSLink {
         if parsed.tls.is_empty() {
             parsed.tls = "none".to_owned();
         }
-        if parsed.r#type == "mkcp" || parsed.r#type == "kcp" {
+        if matches!(parsed.net.as_str(), "mkcp" | "kcp") {
             parsed.path = query_value(&query, "seed").unwrap_or_default();
+        }
+        if parsed.net == "xdrive" {
+            match query_value(&query, "service").as_deref() {
+                Some("local") => {
+                    parsed.path = query_value(&query, "remoteFolder").unwrap_or_default()
+                }
+                None => parsed.path.clear(),
+                Some(_) => {
+                    return Err(OutboundError::BadVless(
+                        "unsupported VLESS XDrive service".to_owned(),
+                    ));
+                }
+            }
         }
         Ok(parsed)
     }
@@ -181,12 +196,17 @@ impl VLESSLink {
                 push_if_non_empty(&mut query, "authority", &self.grpc_authority);
             }
             "meek" => push_if_non_empty(&mut query, "url", &self.path),
+            "hysteria" => push_if_non_empty(&mut query, "auth", &self.hysteria_auth),
+            "xdrive" if !self.path.is_empty() => {
+                query.push(("service".to_owned(), "local".to_owned()));
+                push_if_non_empty(&mut query, "remoteFolder", &self.path);
+            }
             _ => {}
         }
+        push_if_non_empty(&mut query, "flow", &canonical_flow(&self.flow));
         if self.tls != "none" {
             push_if_non_empty(&mut query, "sni", &self.sni);
             push_if_non_empty(&mut query, "alpn", &self.alpn);
-            push_if_non_empty(&mut query, "flow", &canonical_flow(&self.flow));
             push_if_non_empty(&mut query, "fp", &self.fingerprint);
             if let Some(ech) = &self.ech {
                 push_if_non_empty(&mut query, "ech", ech.canonical_base64());
@@ -205,6 +225,15 @@ impl VLESSLink {
         }
         if self.mux {
             query.push(("mux".to_owned(), "1".to_owned()));
+        }
+        if let Some(value) = self.mux_options.concurrency {
+            query.push(("concurrency".to_owned(), value.to_string()));
+        }
+        if let Some(value) = self.mux_options.xudp_concurrency {
+            query.push(("xudpConcurrency".to_owned(), value.to_string()));
+        }
+        if let Some(value) = self.mux_options.udp443 {
+            query.push(("xudpProxyUDP443".to_owned(), value.as_str().to_owned()));
         }
         push_if_non_empty(&mut query, "encryption", &self.encryption);
         query.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -229,10 +258,49 @@ impl VLESSLink {
     }
 }
 
+fn canonical_transport(net: String) -> String {
+    match net.as_str() {
+        "" | "raw" => "tcp".to_owned(),
+        "splithttp" => "xhttp".to_owned(),
+        "kcp" => "mkcp".to_owned(),
+        _ => net,
+    }
+}
+
 fn parse_mux_enabled(query: &[(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)]) -> bool {
     query_value(query, "mux")
         .or_else(|| query_value(query, "muxEnabled"))
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn parse_mux_options(
+    query: &[(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)],
+) -> Result<VlessMuxOptions, OutboundError> {
+    let concurrency = |field| {
+        query_value(query, field)
+            .map(|value| {
+                value.parse::<i16>().map_err(|_| {
+                    OutboundError::BadVless(format!(
+                        "invalid VLESS mux {field}: expected a signed 16-bit integer"
+                    ))
+                })
+            })
+            .transpose()
+    };
+    let udp443 = query_value(query, "xudpProxyUDP443")
+        .map(|value| {
+            VlessUdp443Policy::parse(&value).ok_or_else(|| {
+                OutboundError::BadVless(
+                    "invalid VLESS mux xudpProxyUDP443: expected reject, allow, or skip".to_owned(),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(VlessMuxOptions {
+        concurrency: concurrency("concurrency")?,
+        xudp_concurrency: concurrency("xudpConcurrency")?,
+        udp443,
+    })
 }
 
 fn canonical_flow(flow: &str) -> String {
@@ -336,5 +404,55 @@ fn format_authority(host: &str, port: &str) -> String {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod transport_alias_tests {
+    use super::VLESSLink;
+
+    #[test]
+    fn vless_mux_options_preserve_signed_values_and_udp443_on_export() {
+        use dae_outbound_core::vless::mux::VlessUdp443Policy;
+
+        let base = "vless://test@example.invalid:443?security=tls&mux=1";
+        let link = VLESSLink::parse(&format!(
+            "{base}&concurrency=-1&xudpConcurrency=0&xudpProxyUDP443=skip"
+        ))
+        .unwrap();
+        assert_eq!(link.mux_options.concurrency, Some(-1));
+        assert_eq!(link.mux_options.xudp_concurrency, Some(0));
+        assert_eq!(link.mux_options.udp443, Some(VlessUdp443Policy::Skip));
+        assert_eq!(VLESSLink::parse(&link.export_url()).unwrap(), link);
+        for invalid in [
+            "concurrency=32768",
+            "xudpConcurrency=1.5",
+            "xudpProxyUDP443=direct",
+        ] {
+            assert!(VLESSLink::parse(&format!("{base}&{invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn xray_aliases_keep_vless_transport_fields() {
+        let link = "vless://test@example.invalid:443?security=tls&mode=stream-up&path=%2Froute&extra=%7B%22noSSEHeader%22%3Atrue%7D&encryption=mlkem768x25519plus.native.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let parsed = VLESSLink::parse(&format!("{link}&type=splithttp")).unwrap();
+        assert_eq!(
+            parsed,
+            VLESSLink::parse(&format!("{link}&type=xhttp")).unwrap()
+        );
+        assert_eq!(parsed.xhttp_mode, "stream-up");
+        assert_eq!(parsed.path, "/route");
+        assert_eq!(VLESSLink::parse(&parsed.export_url()).unwrap(), parsed);
+        assert_eq!(
+            VLESSLink::parse(&format!("{link}&type=raw")).unwrap().net,
+            "tcp"
+        );
+        assert_eq!(
+            VLESSLink::parse(&format!("{link}&type=xdrive"))
+                .unwrap()
+                .net,
+            "xdrive"
+        );
     }
 }

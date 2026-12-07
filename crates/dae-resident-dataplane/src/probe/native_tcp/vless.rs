@@ -10,7 +10,9 @@ use dae_outbound_stream::{
     vless::{VlessEncryptedStream, packet},
 };
 use dae_resident_transport::{
+    Hysteria2OwnerRegistryHandle, QuicEndpointCallerClass,
     httpupgrade_handshake_over_resident_tls_async as native_httpupgrade_handshake_over_resident_tls_async,
+    open_plain_vless_tcp_stream, open_vless_carrier,
     websocket_handshake_over_resident_tls_async as native_websocket_handshake_over_resident_tls_async,
     write_websocket_binary_frame_over_resident_tls_async as native_write_websocket_binary_frame_over_resident_tls_async,
 };
@@ -19,9 +21,7 @@ use super::super::super::{ResidentStopSignal, SharedResidentStopSignal};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time;
 
-use super::super::super::client::{
-    open_async_resident_tls_client_with_binding, open_proxy_tcp_stream_with_binding,
-};
+use super::super::super::client::open_async_resident_tls_client_with_binding;
 use super::super::super::plan::{
     ResidentProtocolShape, ResidentProxyBinding, ResidentSecurityUnderlayPlan,
     ResidentStreamWrapperPlan, ResidentXhttpMode,
@@ -48,6 +48,8 @@ pub(super) async fn open_vless_native_tcp_tunnel(
     binding: ResidentProxyBinding,
     target: &str,
     owner_deadline: dae_runtime_control::AbsoluteDeadline,
+    hysteria_owner: Option<&Hysteria2OwnerRegistryHandle>,
+    caller: QuicEndpointCallerClass,
 ) -> Result<Box<dyn NativeTcpTunnel>, NativeTcpProbeError> {
     let selection = native_tcp_probe_selection(binding, target);
     let execution = selection.proxy.execution_plan();
@@ -60,13 +62,61 @@ pub(super) async fn open_vless_native_tcp_tunnel(
             NativeTcpProbeError::Open(format!("build native VLESS TCP request: {err}"))
         })?;
 
-    if execution.protocol == ResidentProtocolShape::VlessMux {
+    if execution.wrapper == ResidentStreamWrapperPlan::Mux {
         return open_vless_mux_native_tcp_tunnel(selection, target, owner_deadline).await;
     }
-    if execution.security == ResidentSecurityUnderlayPlan::None {
-        let mut stream = open_proxy_tcp_stream_with_binding(&selection.proxy, selection.mptcp)
+    if (execution.protocol == ResidentProtocolShape::VlessVision
+        && execution.wrapper != ResidentStreamWrapperPlan::None)
+        || matches!(
+            execution.wrapper,
+            ResidentStreamWrapperPlan::QuicStream | ResidentStreamWrapperPlan::Mkcp
+        )
+    {
+        let encryption = selection
+            .proxy
+            .vless_encryption()
+            .map_err(NativeTcpProbeError::Open)?
+            .ok_or_else(|| {
+                NativeTcpProbeError::Open("VLESS carrier requires Encryption".to_owned())
+            })?;
+        let (carrier, _) = open_vless_carrier(
+            &selection.proxy,
+            selection.mptcp,
+            hysteria_owner.map(|owner| (owner, caller)),
+        )
+        .await
+        .map_err(NativeTcpProbeError::Open)?;
+        let mut stream = VlessEncryptedStream::handshake(carrier, encryption)
             .await
-            .map_err(NativeTcpProbeError::Open)?;
+            .map_err(|err| {
+                NativeTcpProbeError::Open(format!("VLESS Encryption Vision handshake: {err}"))
+            })?;
+        stream.write_all(&request).await.map_err(|err| {
+            NativeTcpProbeError::Open(format!("write VLESS Vision request: {err}"))
+        })?;
+        stream.flush().await.map_err(|err| {
+            NativeTcpProbeError::Open(format!("flush VLESS Vision request: {err}"))
+        })?;
+        return Ok(
+            if execution.protocol == ResidentProtocolShape::VlessVision {
+                open_vless_vision_encrypted_probe(stream, key)
+            } else {
+                boxed_native_tcp_tunnel(VlessNativeTunnel::new(stream))
+            },
+        );
+    }
+    if execution.security == ResidentSecurityUnderlayPlan::None
+        && matches!(
+            execution.wrapper,
+            ResidentStreamWrapperPlan::None
+                | ResidentStreamWrapperPlan::WebSocket
+                | ResidentStreamWrapperPlan::HttpUpgrade
+        )
+    {
+        let mut stream =
+            open_plain_vless_tcp_stream(&selection.proxy, selection.mptcp, execution.wrapper)
+                .await
+                .map_err(NativeTcpProbeError::Open)?;
         if let Some(encryption) = selection
             .proxy
             .vless_encryption()
@@ -83,6 +133,9 @@ pub(super) async fn open_vless_native_tcp_tunnel(
             encrypted.flush().await.map_err(|err| {
                 NativeTcpProbeError::Open(format!("flush native VLESS encrypted request: {err}"))
             })?;
+            if execution.protocol == ResidentProtocolShape::VlessVision {
+                return Ok(open_vless_vision_encrypted_probe(encrypted, key));
+            }
             return Ok(boxed_native_tcp_tunnel(VlessNativeTunnel::new(encrypted)));
         }
         tokio::io::AsyncWriteExt::write_all(&mut stream, &request)
@@ -303,29 +356,7 @@ pub(super) async fn open_vless_native_tcp_tunnel(
             NativeTcpProbeError::Open(format!("flush native VLESS encrypted TLS request: {err}"))
         })?;
         if execution.protocol == ResidentProtocolShape::VlessVision {
-            let (probe, mut relay_side) = tokio::io::duplex(64 * 1024);
-            let stop = ResidentStopSignal::shared();
-            let relay_stop = Arc::clone(&stop);
-            let tunnel_stop = Arc::clone(&stop);
-            let metrics = ResidentDataplaneMetrics::default();
-            let task = tokio::spawn(async move {
-                let _ = relay_tcp_over_vless_vision_duplex(
-                    &mut relay_side,
-                    &mut encrypted,
-                    relay_stop,
-                    key,
-                    Vec::new(),
-                    Vec::new(),
-                    &metrics,
-                )
-                .await;
-                stop.store(true, Ordering::Relaxed);
-            });
-            return Ok(Box::new(SpawnedNativeTcpTunnel::new(
-                probe,
-                task,
-                tunnel_stop,
-            )));
+            return Ok(open_vless_vision_encrypted_probe(encrypted, key));
         }
         return Ok(boxed_native_tcp_tunnel(VlessNativeTunnel::new(encrypted)));
     }
@@ -363,6 +394,34 @@ pub(super) async fn open_vless_native_tcp_tunnel(
     VlessNativeTunnel::new_with_response_prefix(client, response_prefix)
         .map(boxed_native_tcp_tunnel)
         .map_err(NativeTcpProbeError::Open)
+}
+
+fn open_vless_vision_encrypted_probe<S>(
+    mut encrypted: VlessEncryptedStream<S>,
+    key: [u8; 16],
+) -> Box<dyn NativeTcpTunnel>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (probe, mut relay_side) = tokio::io::duplex(64 * 1024);
+    let stop = ResidentStopSignal::shared();
+    let relay_stop = Arc::clone(&stop);
+    let tunnel_stop = Arc::clone(&stop);
+    let metrics = ResidentDataplaneMetrics::default();
+    let task = tokio::spawn(async move {
+        let _ = relay_tcp_over_vless_vision_duplex(
+            &mut relay_side,
+            &mut encrypted,
+            relay_stop,
+            key,
+            Vec::new(),
+            Vec::new(),
+            &metrics,
+        )
+        .await;
+        stop.store(true, Ordering::Relaxed);
+    });
+    Box::new(SpawnedNativeTcpTunnel::new(probe, task, tunnel_stop))
 }
 
 async fn open_vless_meek_native_tcp_tunnel(

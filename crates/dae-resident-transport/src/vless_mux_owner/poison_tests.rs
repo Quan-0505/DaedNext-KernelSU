@@ -56,6 +56,7 @@ async fn poisoned_mux_inventories_close_existing_physical_and_reap_builds() {
     .unwrap();
     let owner = &handle.owner;
     let key = VlessMuxTransportKey {
+        xudp: false,
         generation: owner.generation,
         digest: [0; 32],
     };
@@ -206,6 +207,8 @@ pub(crate) fn test_binding_at(
         xhttp_mode: plan::ResidentXhttpMode::PacketUp,
         xhttp_settings: plan::ResidentXhttpSettingsPlan::default(),
         xhttp_xmux: None,
+        vless_mux: None,
+        vless_hysteria: None,
         tls: "tls".to_owned(),
         allow_insecure: true,
         tls_fragment: None,

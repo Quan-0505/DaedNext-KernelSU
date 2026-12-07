@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use sha2::Digest;
+use smallvec::SmallVec;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -120,26 +121,25 @@ pub fn spawn_udp_direct_session_actor(
     actor_id: u64,
     context: UdpDirectSessionActorContext,
     receiver: mpsc::Receiver<ManagedDirectUdpPacket>,
-    cleanup_tx: mpsc::Sender<UdpSessionCleanup<UdpDirectSessionKey>>,
+    cleanup_tx: impl Into<UdpSessionCleanupSender<UdpDirectSessionKey>>,
 ) -> JoinHandle<()> {
+    let cleanup = UdpSessionCleanupGuard::new(
+        key.clone(),
+        actor_id,
+        cleanup_tx.into(),
+        Arc::clone(&context.metrics),
+    );
     tokio::spawn(async move {
-        run_udp_direct_session_actor(key, actor_id, context, receiver, cleanup_tx).await;
+        let _cleanup = cleanup;
+        run_udp_direct_session_actor(key, context, receiver).await;
     })
 }
 
 async fn run_udp_direct_session_actor(
     key: UdpDirectSessionKey,
-    actor_id: u64,
     context: UdpDirectSessionActorContext,
     mut receiver: mpsc::Receiver<ManagedDirectUdpPacket>,
-    cleanup_tx: mpsc::Sender<UdpSessionCleanup<UdpDirectSessionKey>>,
 ) {
-    let _cleanup_guard = UdpSessionCleanupGuard::new(
-        key.clone(),
-        actor_id,
-        cleanup_tx,
-        Arc::clone(&context.metrics),
-    );
     let _guard = UdpManagedSessionGuard::new(
         Arc::clone(&context.active_sessions),
         Arc::clone(&context.metrics),
@@ -164,17 +164,19 @@ async fn run_udp_direct_session_actor(
     let idle_timer = time::sleep(idle_timeout);
     tokio::pin!(idle_timer);
     let mut stop_listener = context.actor_stop.listener();
+    let mut idle_retiring = false;
     'session: loop {
-        if time::Instant::now() >= last_activity + idle_timeout && receiver.is_empty() {
+        // Seal on expiry, then let recv observe EOF after pending sends finish.
+        if !idle_retiring
+            && time::Instant::now() >= last_activity + idle_timeout
+            && receiver.is_empty()
+        {
             receiver.close();
-            if receiver.is_empty() {
-                stop_reason = "idle-timeout".to_owned();
-                break;
-            }
-            // An enqueue won the idle/close race. Drain that accepted work;
-            // the sealed channel prevents any later packet joining this actor.
+            idle_retiring = true;
         }
-        idle_timer.as_mut().reset(last_activity + idle_timeout);
+        if !idle_retiring {
+            idle_timer.as_mut().reset(last_activity + idle_timeout);
+        }
         tokio::select! {
             biased;
             _ = stop_listener.cancelled() => {
@@ -184,7 +186,10 @@ async fn run_udp_direct_session_actor(
             maybe_managed = receiver.recv() => {
                 let mut managed = match maybe_managed {
                     Some(managed) => managed,
-                    None => break,
+                    None => {
+                        if idle_retiring { stop_reason = "idle-timeout".to_owned(); }
+                        break;
+                    }
                 };
                 if let Some(work) = managed.work.as_mut() {
                     work.transition(ResidentUdpWorkStage::Processing);
@@ -217,13 +222,13 @@ async fn run_udp_direct_session_actor(
                 }
                 let batch = context.collect_outbound_batch(managed, &mut receiver);
                 packets += batch.len().saturating_sub(1) as u64;
-                let batch: Vec<_> = batch.into_iter().map(|mut packet| {
+                let batch: SmallVec<[_; 1]> = batch.into_iter().map(|mut packet| {
                     let mut work = packet.work.take();
                     if let Some(work) = work.as_mut() { work.transition(ResidentUdpWorkStage::Processing); }
                     let queued = super::session_actor::UdpQueuedPacketGuard::new(&context.metrics, packet.packet.payload.len());
                     (packet, work, queued)
                 }).collect();
-                let datagrams: Vec<_> = batch.iter().map(|(managed, _, _)| UdpSendMessage {
+                let datagrams: SmallVec<[_; 1]> = batch.iter().map(|(managed, _, _)| UdpSendMessage {
                     payload: &managed.packet.payload, peer: Some(managed.original_dst),
                 }).collect();
                 let Some(session_ref) = session.as_ref() else { stop_reason = "direct-session-missing".to_owned(); break 'session; };
@@ -232,6 +237,7 @@ async fn run_udp_direct_session_actor(
                     _ = stop_listener.cancelled() => { stop_reason = "generation-stop".to_owned(); break 'session; }
                     result = time::timeout(RESIDENT_UDP_RESPONSE_TIMEOUT, session_ref.send_batch(&datagrams)) => result,
                 };
+                drop(datagrams);
                 let timed_out = send_results.is_err();
                 let send_results = send_results.unwrap_or_else(|_| (0..batch.len()).map(|_| Err("direct UDP batch send timed out".to_owned())).collect());
                 for ((managed, _work, mut queued), result) in batch.into_iter().zip(send_results) {
@@ -278,15 +284,7 @@ async fn run_udp_direct_session_actor(
                     }
                 }
             }
-            _ = &mut idle_timer => {
-                if time::Instant::now() < last_activity + idle_timeout || !receiver.is_empty() {
-                    continue;
-                }
-                receiver.close();
-                if !receiver.is_empty() { continue; }
-                stop_reason = "idle-timeout".to_owned();
-                break;
-            }
+            _ = &mut idle_timer, if !idle_retiring => {}
             _ = wait_direct_udp_response_buffer_reclaim(
                 session.as_ref(),
                 context.response_buffer_idle_timeout,
@@ -301,10 +299,13 @@ async fn run_udp_direct_session_actor(
         }
     }
 
-    let queued_dropped =
-        super::session_actor::close_udp_actor_queue(&mut receiver, &context.metrics, |packet| {
-            packet.packet.payload.len()
-        });
+    let queued_dropped = super::session_actor::finish_udp_actor_queue(
+        &mut receiver,
+        &context.metrics,
+        |packet| packet.packet.payload.len(),
+        async {},
+    )
+    .await;
     append_event_with_metadata(
         &context.event_file,
         &context.event_lock,
@@ -449,9 +450,12 @@ impl DirectUdpSession {
         })
     }
 
-    async fn send_batch(&self, datagrams: &[UdpSendMessage<'_>]) -> Vec<Result<(), String>> {
-        let mut results = Vec::with_capacity(datagrams.len());
-        if cfg!(feature = "test-scalar-udp-send") {
+    async fn send_batch(
+        &self,
+        datagrams: &[UdpSendMessage<'_>],
+    ) -> SmallVec<[Result<(), String>; 1]> {
+        let mut results = SmallVec::with_capacity(datagrams.len());
+        if datagrams.len() == 1 || cfg!(feature = "test-scalar-udp-send") {
             for datagram in datagrams {
                 results.push(self.send_datagram(datagram).await);
             }
@@ -507,15 +511,12 @@ impl DirectUdpSession {
 
     fn try_recv_response(&mut self) -> Result<Option<(SocketAddr, Vec<u8>)>, String> {
         let mut response_buf = std::mem::take(&mut self.response_buf);
-        if response_buf.len() < UDP_DIRECT_RESPONSE_CAPACITY {
-            response_buf.resize(UDP_DIRECT_RESPONSE_CAPACITY, 0);
-        }
+        response_buf.clear();
+        // Keep room for a whole datagram without initializing unused bytes.
+        response_buf.reserve_exact(UDP_DIRECT_RESPONSE_CAPACITY);
         self.response_buffer_last_used = Some(time::Instant::now());
-        match self.socket.try_recv_from(&mut response_buf) {
-            Ok((read, peer)) => {
-                response_buf.truncate(read);
-                Ok(Some((peer, response_buf)))
-            }
+        match self.socket.try_recv_buf_from(&mut response_buf) {
+            Ok((_, peer)) => Ok(Some((peer, response_buf))),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -723,6 +724,24 @@ mod tests {
         let (_, response) = session.try_recv_response().unwrap().unwrap();
         assert_eq!(response, expected);
         server.join().unwrap();
+        let allocation = response.as_ptr();
+        // Simulate a buffer returned with the previous datagram still in it.
+        session.response_buf = response;
+        let upstream = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        for payload in [b"short".as_slice(), b"".as_slice()] {
+            upstream
+                .send_to(payload, session.socket.local_addr().unwrap())
+                .unwrap();
+            time::timeout(Duration::from_secs(1), session.wait_readable())
+                .await
+                .unwrap()
+                .unwrap();
+            let (sender, response) = session.try_recv_response().unwrap().unwrap();
+            assert_eq!(sender, upstream.local_addr().unwrap());
+            assert_eq!(response, payload);
+            assert_eq!(response.as_ptr(), allocation);
+            session.recycle_response_buffer(response);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

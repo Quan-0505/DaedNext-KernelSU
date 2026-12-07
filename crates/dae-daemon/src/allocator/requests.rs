@@ -62,6 +62,7 @@ struct PendingAllocatorReclaimRequests {
     publication_overflow: u64,
     publication_through: Option<u64>,
     requested_at: Option<Instant>,
+    failed_attempts: u8,
 }
 
 impl Default for PendingAllocatorReclaimRequests {
@@ -75,6 +76,7 @@ impl Default for PendingAllocatorReclaimRequests {
             publication_overflow: 0,
             publication_through: None,
             requested_at: None,
+            failed_attempts: 0,
         }
     }
 }
@@ -116,6 +118,7 @@ impl PendingAllocatorReclaimRequests {
         self.request_count = self.request_count.saturating_add(batch.request_count);
         self.scope = self.scope.max(batch.scope);
         self.urgency = self.urgency.max(batch.urgency);
+        self.failed_attempts = self.failed_attempts.max(batch.failed_attempts);
         self.requested_at = match (self.requested_at, batch.requested_at) {
             (Some(current), Some(restored)) => Some(current.min(restored)),
             (current @ Some(_), None) => current,
@@ -148,6 +151,7 @@ impl PendingAllocatorReclaimRequests {
             publication_overflow: pending.publication_overflow,
             publication_through: pending.publication_through,
             requested_at: pending.requested_at,
+            failed_attempts: pending.failed_attempts,
         }
     }
 }
@@ -155,6 +159,7 @@ impl PendingAllocatorReclaimRequests {
 #[derive(Debug, Default)]
 struct AllocatorReclaimRequestRegistry {
     pending: PendingAllocatorReclaimRequests,
+    control_plane_pending: PendingAllocatorReclaimRequests,
     requested_total: u64,
     global_requested_total: u64,
     control_plane_requested_total: u64,
@@ -172,6 +177,19 @@ struct AllocatorReclaimRequestRegistry {
     publication_in_flight_through: Option<u64>,
 }
 
+impl AllocatorReclaimRequestRegistry {
+    fn pending_for_scope(
+        &mut self,
+        scope: AllocatorReclaimScope,
+    ) -> &mut PendingAllocatorReclaimRequests {
+        if cfg!(feature = "allocator-jemalloc") && scope == AllocatorReclaimScope::ControlPlane {
+            &mut self.control_plane_pending
+        } else {
+            &mut self.pending
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AllocatorReclaimRequestBatch {
     reason_bits: u64,
@@ -182,6 +200,7 @@ pub(crate) struct AllocatorReclaimRequestBatch {
     publication_overflow: u64,
     publication_through: Option<u64>,
     requested_at: Option<Instant>,
+    pub(crate) failed_attempts: u8,
 }
 
 impl AllocatorReclaimReason {
@@ -322,6 +341,7 @@ impl AllocatorReclaimRequestBatch {
             "publicationOverflow": self.publication_overflow,
             "publicationThrough": self.publication_through,
             "oldestRequestAgeMillis": self.requested_at.map(|at| at.elapsed().as_millis().to_string()),
+            "failedAttempts": self.failed_attempts,
         })
     }
 }
@@ -412,19 +432,18 @@ fn allocator_request_reclaim_with(
             });
         }
     }
-    if !registry.pending.is_empty() {
+    let pending = registry.pending_for_scope(scope);
+    let merged = !pending.is_empty();
+    let previous_overflow = pending.publication_overflow;
+    pending.merge_request(reason, scope, urgency, publication_id, requested_at);
+    let overflow = pending
+        .publication_overflow
+        .saturating_sub(previous_overflow);
+    if merged {
         registry.merged_total = registry.merged_total.saturating_add(1);
     }
-    let previous_overflow = registry.pending.publication_overflow;
-    registry
-        .pending
-        .merge_request(reason, scope, urgency, publication_id, requested_at);
-    registry.publication_overflow_total = registry.publication_overflow_total.saturating_add(
-        registry
-            .pending
-            .publication_overflow
-            .saturating_sub(previous_overflow),
-    );
+    registry.publication_overflow_total =
+        registry.publication_overflow_total.saturating_add(overflow);
     let receipt = json!({
         "status": "requested",
         "reason": reason.as_str(),
@@ -474,6 +493,14 @@ pub(crate) fn allocator_pending_reclaim_requests() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn allocator_pending_control_plane_reclaim() -> bool {
+    RECLAIM_REQUEST_REGISTRY
+        .get_or_init(|| Mutex::new(AllocatorReclaimRequestRegistry::default()))
+        .lock()
+        .map(|registry| !registry.control_plane_pending.is_empty())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 fn allocator_pending_publication_reclaim() -> bool {
     RECLAIM_REQUEST_REGISTRY
@@ -515,13 +542,23 @@ fn allocator_pending_reclaim_scope() -> Option<AllocatorReclaimScope> {
 }
 
 pub(crate) fn allocator_take_reclaim_requests() -> AllocatorReclaimRequestBatch {
+    allocator_take_reclaim_requests_for_scope(AllocatorReclaimScope::Global)
+}
+
+pub(crate) fn allocator_take_control_plane_reclaim() -> AllocatorReclaimRequestBatch {
+    allocator_take_reclaim_requests_for_scope(AllocatorReclaimScope::ControlPlane)
+}
+
+fn allocator_take_reclaim_requests_for_scope(
+    scope: AllocatorReclaimScope,
+) -> AllocatorReclaimRequestBatch {
     let Ok(mut registry) = RECLAIM_REQUEST_REGISTRY
         .get_or_init(|| Mutex::new(AllocatorReclaimRequestRegistry::default()))
         .lock()
     else {
         return AllocatorReclaimRequestBatch::default();
     };
-    let batch = registry.pending.take();
+    let batch = registry.pending_for_scope(scope).take();
     registry.publication_in_flight_through = registry
         .publication_in_flight_through
         .max(batch.publication_through);
@@ -539,7 +576,7 @@ pub(crate) fn allocator_restore_reclaim_requests(batch: &AllocatorReclaimRequest
         .get_or_init(|| Mutex::new(AllocatorReclaimRequestRegistry::default()))
         .lock()
     {
-        registry.pending.merge_batch(batch);
+        registry.pending_for_scope(batch.scope).merge_batch(batch);
         if registry.publication_in_flight_through == batch.publication_through {
             registry.publication_in_flight_through = None;
         }
@@ -603,6 +640,10 @@ pub(super) fn allocator_reclaim_request_snapshot_json() -> Value {
     else {
         return json!({"status": "unavailable"});
     };
+    let mut control_plane = registry.control_plane_pending.clone();
+    let control_plane = control_plane.take();
+    let mut pending = registry.pending.clone();
+    pending.merge_batch(&control_plane);
     json!({
         "requestedTotal": registry.requested_total,
         "globalRequestedTotal": registry.global_requested_total,
@@ -615,16 +656,8 @@ pub(super) fn allocator_reclaim_request_snapshot_json() -> Value {
         "publicationOverflowTotal": registry.publication_overflow_total,
         "publicationPurgedThrough": registry.publication_purged_through,
         "publicationInFlightThrough": registry.publication_in_flight_through,
-        "pending": AllocatorReclaimRequestBatch {
-            reason_bits: registry.pending.reason_bits,
-            request_count: registry.pending.request_count,
-            scope: registry.pending.scope,
-            urgency: registry.pending.urgency,
-            publication_ids: registry.pending.publication_ids.clone(),
-            publication_overflow: registry.pending.publication_overflow,
-            publication_through: registry.pending.publication_through,
-            requested_at: registry.pending.requested_at,
-        }.json(),
+        "pending": pending.take().json(),
+        "controlPlanePending": control_plane.json(),
         "publicationPurges": registry.publication_purges.iter().map(|(publication_id, count)| {
             json!({"publicationId": publication_id, "purgeCount": count})
         }).collect::<Vec<_>>(),
@@ -635,20 +668,11 @@ pub(super) fn allocator_reclaim_request_snapshot_json() -> Value {
 mod tests {
     use super::*;
 
-    static REQUEST_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn reset_requests() {
-        let mut registry = RECLAIM_REQUEST_REGISTRY
-            .get_or_init(|| Mutex::new(AllocatorReclaimRequestRegistry::default()))
-            .lock()
-            .unwrap();
-        *registry = AllocatorReclaimRequestRegistry::default();
-    }
-
     #[test]
     fn deferred_reclaim_requests_merge_scope_urgency_reasons_and_count() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
 
         let _ = allocator_request_control_plane_reclaim();
         allocator_request_reclaim(AllocatorReclaimReason::GroupHealthProbe);
@@ -663,23 +687,36 @@ mod tests {
         );
 
         let batch = allocator_take_reclaim_requests();
-        assert_eq!(batch.request_count(), 3);
         assert_eq!(batch.scope(), AllocatorReclaimScope::Global);
-        assert_eq!(
-            batch.reasons().collect::<Vec<_>>(),
-            vec![
-                AllocatorReclaimReason::ManualLatencyProbe,
-                AllocatorReclaimReason::GroupHealthProbe,
-                AllocatorReclaimReason::ControlPlaneIdle,
-            ]
-        );
+        let mut reasons = vec![
+            AllocatorReclaimReason::ManualLatencyProbe,
+            AllocatorReclaimReason::GroupHealthProbe,
+        ];
+        if cfg!(feature = "allocator-jemalloc") {
+            let scoped = allocator_take_control_plane_reclaim();
+            assert_eq!(scoped.scope(), AllocatorReclaimScope::ControlPlane);
+            assert_eq!(scoped.request_count(), 1);
+            assert!(scoped.is_only(AllocatorReclaimReason::ControlPlaneIdle));
+            allocator_restore_reclaim_requests(&scoped);
+            assert!(allocator_pending_control_plane_reclaim());
+            assert!(
+                allocator_take_control_plane_reclaim()
+                    .is_only(AllocatorReclaimReason::ControlPlaneIdle)
+            );
+        } else {
+            reasons.push(AllocatorReclaimReason::ControlPlaneIdle);
+        }
+        assert_eq!(batch.request_count(), reasons.len() as u64);
+        assert_eq!(batch.reasons().collect::<Vec<_>>(), reasons);
         assert!(!allocator_pending_reclaim_requests());
+        assert!(!allocator_pending_control_plane_reclaim());
     }
 
     #[test]
     fn same_publication_is_pending_once_and_purged_at_most_once() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
 
         let first =
             allocator_request_reclaim_for_publication(AllocatorReclaimReason::ReloadCompleted, 42);
@@ -705,8 +742,9 @@ mod tests {
 
     #[test]
     fn publication_reclaim_overflow_remains_deduplicated_during_retry_and_after_purge() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
         for id in 1..=256 {
             assert_eq!(
                 allocator_request_reclaim_for_publication(
@@ -748,13 +786,13 @@ mod tests {
             assert_eq!(receipt["alreadyPurged"], true);
         }
         assert!(!allocator_pending_reclaim_requests());
-        reset_requests();
     }
 
     #[test]
     fn publication_reclaim_history_eviction_does_not_forget_successful_purges() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
         for id in 1..=(MAX_PUBLICATION_PURGE_HISTORY as u64 + 2) {
             allocator_request_reclaim_for_publication(AllocatorReclaimReason::ReloadCompleted, id);
             allocator_record_publication_reclaim(&allocator_take_reclaim_requests());
@@ -769,13 +807,13 @@ mod tests {
             true
         );
         assert!(!allocator_pending_reclaim_requests());
-        reset_requests();
     }
 
     #[test]
     fn retired_generation_only_detection_does_not_hide_a_merged_reload() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
 
         allocator_request_reclaim(AllocatorReclaimReason::RetiredGenerationReleased);
         assert!(allocator_pending_reclaim_is_only(
@@ -791,8 +829,9 @@ mod tests {
 
     #[test]
     fn a_taken_batch_can_be_restored_without_losing_metadata() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
         let _ =
             allocator_request_reclaim_for_publication(AllocatorReclaimReason::ReloadCompleted, 7);
         let batch = allocator_take_reclaim_requests();
@@ -805,8 +844,9 @@ mod tests {
 
     #[test]
     fn a_new_request_wakes_the_event_driven_coordinator_wait() {
-        let _guard = REQUEST_TEST_LOCK.lock().unwrap();
-        reset_requests();
+        if !crate::tests::in_isolated_process() {
+            return;
+        }
         let epoch = allocator_reclaim_request_wake_epoch();
         let requested = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(10));

@@ -40,6 +40,7 @@ impl ProductRuntimeInterfaceRecoverySupervisor {
                             &request,
                             Instant::now(),
                         )
+                        && let Ok(_geodata) = dae_product_control::geodata::lock_geodata_snapshot()
                         && let Ok(permit) =
                             coordinator.begin_apply(RuntimeApplyIntent::InterfaceRecovery)
                     {
@@ -181,6 +182,7 @@ fn reload_resident_interface_if_current(
         config_content,
         PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE,
         &[],
+        None,
     )?;
     let identity = recovered_runtime_identity(inner, request)?;
     if let Some(state) = state {

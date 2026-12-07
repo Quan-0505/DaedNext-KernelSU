@@ -100,6 +100,7 @@ pub enum ResidentUdpExecutorFactory {
     Shadowsocks2022,
     VlessStandard(ResidentStreamPacketTransport),
     VlessVisionXudp,
+    VlessMuxXudp,
     Trojan(ResidentStreamPacketTransport),
     Vmess(ResidentStreamPacketTransport),
     AnyTlsPacketStream,
@@ -128,6 +129,7 @@ impl ResidentUdpExecutorFactory {
             }
             Self::VlessStandard(_)
             | Self::VlessVisionXudp
+            | Self::VlessMuxXudp
             | Self::Vmess(_)
             | Self::AnyTlsPacketStream => {
                 ResidentUdpSourceContract::fixed_target(Wire::SessionBoundTarget)
@@ -147,6 +149,7 @@ impl ResidentUdpExecutorFactory {
             | Self::Shadowsocks2022
             | Self::VlessStandard(_)
             | Self::VlessVisionXudp
+            | Self::VlessMuxXudp
             | Self::Trojan(_)
             | Self::Vmess(_)
             | Self::AnyTlsPacketStream
@@ -183,20 +186,23 @@ impl ResidentUdpExecutorFactory {
             ResidentProxyProtocolPlan::TrojanInnerShadowsocksTcpTls { .. } => {
                 Self::PolicyClosed(Closed::TrojanInnerShadowsocks)
             }
-            ResidentProxyProtocolPlan::VlessMuxTcpTls { .. } => {
-                Self::PolicyClosed(Closed::VlessMux)
+            ResidentProxyProtocolPlan::VlessMuxTcpTls { .. } if proxy.vless_xudp_enabled() => {
+                Self::VlessMuxXudp
             }
             ResidentProxyProtocolPlan::VlessVisionTcpTls {
                 encryption: Some(_),
                 ..
             } if is_xtls_rprx_vision_flow(&proxy.flow)
-                && matches!(wrapper, ResidentStreamWrapperPlan::None)
-                && security.is_tls_stream() =>
+                && matches!(
+                    wrapper,
+                    ResidentStreamWrapperPlan::None
+                        | ResidentStreamWrapperPlan::WebSocket
+                        | ResidentStreamWrapperPlan::HttpUpgrade
+                        | ResidentStreamWrapperPlan::Grpc
+                        | ResidentStreamWrapperPlan::Xhttp(_)
+                ) =>
             {
-                // Xray carries Vision UDP through the VLESS mux/XUDP
-                // command.  Encryption wraps the physical TLS/Reality byte
-                // stream before that request; it is not ordinary UDP-over-
-                // stream framing and therefore uses the Vision executor.
+                // Vision uses VLESS mux/XUDP inside the encrypted byte stream.
                 Self::VlessVisionXudp
             }
             ResidentProxyProtocolPlan::VlessVisionTcpTls {
@@ -214,49 +220,10 @@ impl ResidentUdpExecutorFactory {
             ResidentProxyProtocolPlan::VlessVisionTcpTls { .. } if !proxy.flow.is_empty() => {
                 Self::PolicyClosed(Closed::VlessUnsupportedShape)
             }
-            ResidentProxyProtocolPlan::VlessVisionTcpTls { .. } => match wrapper {
-                ResidentStreamWrapperPlan::None
-                    if security == ResidentSecurityUnderlayPlan::None =>
-                {
-                    Self::VlessStandard(Stream::PlainTcp)
-                }
-                ResidentStreamWrapperPlan::None if security.is_tls_stream() => {
-                    Self::VlessStandard(Stream::TlsTcp)
-                }
-                ResidentStreamWrapperPlan::WebSocket
-                    if security == ResidentSecurityUnderlayPlan::None =>
-                {
-                    Self::VlessStandard(Stream::WebSocketPlain)
-                }
-                ResidentStreamWrapperPlan::WebSocket if security.is_tls_stream() => {
-                    Self::VlessStandard(Stream::WebSocketTls)
-                }
-                ResidentStreamWrapperPlan::HttpUpgrade
-                    if security == ResidentSecurityUnderlayPlan::None =>
-                {
-                    Self::VlessStandard(Stream::HttpUpgradePlain)
-                }
-                ResidentStreamWrapperPlan::HttpUpgrade if security.is_tls_stream() => {
-                    Self::VlessStandard(Stream::HttpUpgradeTls)
-                }
-                ResidentStreamWrapperPlan::Grpc if security.is_tls_stream() => {
-                    Self::VlessStandard(Stream::GrpcTls)
-                }
-                ResidentStreamWrapperPlan::H2 if security.is_tls_stream() => {
-                    Self::VlessStandard(Stream::H2Tls)
-                }
-                ResidentStreamWrapperPlan::Xhttp(ResidentXhttpHttpVersion::H1) => {
-                    Self::VlessStandard(Stream::XhttpH1)
-                }
-                ResidentStreamWrapperPlan::Xhttp(ResidentXhttpHttpVersion::H2) => {
-                    Self::VlessStandard(Stream::XhttpH2)
-                }
-                ResidentStreamWrapperPlan::Xhttp(ResidentXhttpHttpVersion::H3) => {
-                    Self::VlessStandard(Stream::XhttpH3)
-                }
-                ResidentStreamWrapperPlan::Meek => Self::PolicyClosed(Closed::VlessMeek),
-                _ => Self::PolicyClosed(Closed::VlessUnsupportedShape),
-            },
+            ResidentProxyProtocolPlan::VlessVisionTcpTls { ref encryption, .. }
+            | ResidentProxyProtocolPlan::VlessMuxTcpTls { ref encryption, .. } => {
+                Self::vless_standard(wrapper, security, encryption.is_some())
+            }
             ResidentProxyProtocolPlan::TrojanTcpTls { .. } => match wrapper {
                 ResidentStreamWrapperPlan::None => Self::Trojan(Stream::TlsTcp),
                 ResidentStreamWrapperPlan::WebSocket => Self::Trojan(Stream::WebSocketTls),
@@ -317,7 +284,7 @@ impl ResidentUdpExecutorFactory {
             Self::Socks5Associate => "resident-socks5-udp-associate",
             Self::ShadowsocksAead => "resident-shadowsocks-aead-datagram",
             Self::Shadowsocks2022 => "resident-shadowsocks-2022-datagram",
-            Self::VlessVisionXudp => "resident-vless-xudp",
+            Self::VlessVisionXudp | Self::VlessMuxXudp => "resident-vless-xudp",
             Self::VlessStandard(transport) => vless_executor_label(transport),
             Self::Trojan(transport) => trojan_executor_label(transport),
             Self::Vmess(transport) => vmess_executor_label(transport),
@@ -339,7 +306,7 @@ impl ResidentUdpExecutorFactory {
             Self::Socks5Associate => UdpPacketSemantics::UdpAssociate,
             Self::ShadowsocksAead => UdpPacketSemantics::DatagramAead,
             Self::Shadowsocks2022 => UdpPacketSemantics::DatagramAead2022,
-            Self::VlessVisionXudp => UdpPacketSemantics::Xudp,
+            Self::VlessVisionXudp | Self::VlessMuxXudp => UdpPacketSemantics::Xudp,
             Self::VlessStandard(_)
             | Self::Trojan(_)
             | Self::Vmess(_)
@@ -365,6 +332,43 @@ impl ResidentUdpExecutorFactory {
             Self::PolicyClosed(reason) => Some(reason.reason()),
             _ => None,
         }
+    }
+}
+
+impl ResidentUdpExecutorFactory {
+    pub fn vless_standard(
+        wrapper: ResidentStreamWrapperPlan,
+        security: ResidentSecurityUnderlayPlan,
+        encrypted: bool,
+    ) -> Self {
+        use ResidentStreamPacketTransport as Stream;
+        use ResidentStreamWrapperPlan as Wrapper;
+        use ResidentUdpPolicyClosedReason as Closed;
+
+        let plain = security == ResidentSecurityUnderlayPlan::None;
+        let tls = security.is_tls_stream();
+        let transport = match wrapper {
+            Wrapper::None | Wrapper::Mux if plain => Stream::PlainTcp,
+            Wrapper::None | Wrapper::Mux if tls => Stream::TlsTcp,
+            Wrapper::WebSocket if plain => Stream::WebSocketPlain,
+            Wrapper::WebSocket if tls => Stream::WebSocketTls,
+            Wrapper::HttpUpgrade if plain => Stream::HttpUpgradePlain,
+            Wrapper::HttpUpgrade if tls => Stream::HttpUpgradeTls,
+            Wrapper::Grpc if tls || (plain && encrypted) => Stream::GrpcTls,
+            Wrapper::H2 if tls => Stream::H2Tls,
+            Wrapper::Mkcp if encrypted && (plain || tls) => Stream::TlsTcp,
+            Wrapper::QuicStream
+                if encrypted && security == ResidentSecurityUnderlayPlan::QuicTls =>
+            {
+                Stream::TlsTcp
+            }
+            Wrapper::Xhttp(ResidentXhttpHttpVersion::H1) => Stream::XhttpH1,
+            Wrapper::Xhttp(ResidentXhttpHttpVersion::H2) => Stream::XhttpH2,
+            Wrapper::Xhttp(ResidentXhttpHttpVersion::H3) => Stream::XhttpH3,
+            Wrapper::Meek => return Self::PolicyClosed(Closed::VlessMeek),
+            _ => return Self::PolicyClosed(Closed::VlessUnsupportedShape),
+        };
+        Self::VlessStandard(transport)
     }
 }
 

@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 mod reclaim;
 use self::reclaim::allocator_reclaim_impl;
+#[cfg(all(
+    feature = "allocator-jemalloc",
+    target_os = "linux",
+    target_env = "gnu"
+))]
+pub(crate) use self::reclaim::allocator_trim_native_heap;
 mod activity;
 pub(crate) use self::activity::{
     AllocatorReclaimBusyKind, allocator_reclaim_busy, allocator_reclaim_busy_completion_count,
@@ -33,11 +39,12 @@ mod requests;
 pub(crate) use self::requests::allocator_reset_reclaim_requests_for_test;
 pub(crate) use self::requests::{
     AllocatorReclaimRequestBatch, AllocatorReclaimScope, allocator_discard_reclaim_requests,
-    allocator_notify_reclaim_monitor, allocator_pending_reclaim_requests,
-    allocator_reclaim_request_wake_epoch, allocator_record_publication_reclaim,
-    allocator_record_trailing_reclaim_evaluation, allocator_request_control_plane_reclaim,
-    allocator_request_reclaim, allocator_request_reclaim_for_publication,
-    allocator_restore_reclaim_requests, allocator_take_reclaim_requests,
+    allocator_notify_reclaim_monitor, allocator_pending_control_plane_reclaim,
+    allocator_pending_reclaim_requests, allocator_reclaim_request_wake_epoch,
+    allocator_record_publication_reclaim, allocator_record_trailing_reclaim_evaluation,
+    allocator_request_control_plane_reclaim, allocator_request_reclaim,
+    allocator_request_reclaim_for_publication, allocator_restore_reclaim_requests,
+    allocator_take_control_plane_reclaim, allocator_take_reclaim_requests,
     allocator_wait_for_reclaim_request_since,
 };
 
@@ -199,6 +206,7 @@ pub(crate) fn allocator_effective_configuration_json() -> Value {
             Err(error) => json!({"available": false, "error": error}),
         }
     }
+    let tcache_max = mallctl::read_usize(b"opt.tcache_max\0");
     json!({
         "available": true,
         "optNarenas": value(mallctl::read_u32(b"opt.narenas\0")),
@@ -207,7 +215,9 @@ pub(crate) fn allocator_effective_configuration_json() -> Value {
         "optDirtyDecayMs": value(mallctl::read_isize(b"opt.dirty_decay_ms\0")),
         "optMuzzyDecayMs": value(mallctl::read_isize(b"opt.muzzy_decay_ms\0")),
         "optPercpuArena": value(mallctl::read_c_string(b"opt.percpu_arena\0")),
-        "optLgTcacheMax": value(mallctl::read_usize(b"opt.lg_tcache_max\0")),
+        "optTcacheMax": value(tcache_max.clone()),
+        "optLgTcacheMax": value(tcache_max.and_then(|bytes| bytes.checked_ilog2().ok_or_else(|| "zero tcache size".to_owned()))),
+        "optRetain": value(mallctl::read_bool(b"opt.retain\0")),
     })
 }
 
@@ -350,13 +360,18 @@ fn allocator_reclaim_detail(
             .map(|stats| json!(stats.bytes_json()))
             .unwrap_or(Value::Null),
     );
+    let resident_decrease = json!(
+        stats_before
+            .zip(stats_after)
+            .map(|(before, after)| before.resident.saturating_sub(after.resident).to_string())
+    );
     detail.insert(
         "physicalResidentReleasedBytes".to_owned(),
-        json!(
-            stats_before
-                .zip(stats_after)
-                .map(|(before, after)| before.resident.saturating_sub(after.resident).to_string())
-        ),
+        resident_decrease.clone(),
+    );
+    detail.insert(
+        "jemallocResidentDecreaseBytes".to_owned(),
+        resident_decrease,
     );
     Value::Object(detail)
 }

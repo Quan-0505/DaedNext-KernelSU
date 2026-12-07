@@ -60,6 +60,7 @@ pub(super) struct ProductRuntimeManager {
     startup_recovery: Mutex<ProductRuntimeStartupRecoverySupervisor>,
     process_http_config: Mutex<Option<ProductHttpWorkerConfig>>,
     pprof_runtime: Arc<ProductPprofRuntime>,
+    pub(super) active_system_ca: Mutex<Option<dae_tls::SystemCaIdentity>>,
     runtime_required_for_readiness: AtomicBool,
     #[cfg(test)]
     summary_render_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -330,6 +331,21 @@ const PRODUCT_RUNTIME_INTERFACE_RECOVERY_RETRY: Duration = Duration::from_secs(3
 const PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE: &str = "interface-monitor";
 
 impl ProductRuntimeManager {
+    pub(super) fn has_transition_identity(&self, identity: RuntimeTransitionIdentity) -> bool {
+        self.inner()
+            .lock()
+            .is_ok_and(|state| state.transition_identity == Some(identity))
+    }
+
+    pub(super) fn transition_for_reload(
+        &self,
+        prepared: &PreparedProductRuntime,
+    ) -> Result<RuntimeTransitionClass, String> {
+        self.inner()
+            .lock()
+            .map(|state| prepared.transition_from(&state))
+            .map_err(|_| "product runtime manager lock poisoned".to_owned())
+    }
     fn reconciler(&self) -> &RuntimeReconciler {
         self.domain.reconciler()
     }
@@ -369,6 +385,7 @@ impl ProductRuntimeManager {
             startup_recovery: Mutex::new(ProductRuntimeStartupRecoverySupervisor::default()),
             process_http_config: Mutex::new(None),
             pprof_runtime: Arc::new(ProductPprofRuntime::default()),
+            active_system_ca: Mutex::new(None),
             runtime_required_for_readiness: AtomicBool::new(false),
             #[cfg(test)]
             summary_render_barrier: Mutex::new(None),
@@ -384,7 +401,13 @@ impl ProductRuntimeManager {
         latency_seed: &[Value],
     ) -> Result<RuntimeStartOutcome, String> {
         let prepared = prepare_product_runtime_candidate(config.into())?;
-        self.reload_prepared_with_config_content(prepared, config_content, source, latency_seed)
+        self.reload_prepared_with_config_content(
+            prepared,
+            config_content,
+            source,
+            latency_seed,
+            None,
+        )
     }
 
     pub(super) fn reload_prepared_with_config_content(
@@ -393,6 +416,7 @@ impl ProductRuntimeManager {
         config_content: Option<String>,
         source: &str,
         latency_seed: &[Value],
+        snapshot: Option<&ProductRuntimeApplySnapshot>,
     ) -> Result<RuntimeStartOutcome, String> {
         reload_prepared_product_runtime_with_config_content(
             self.domain.lifecycle(),
@@ -401,6 +425,7 @@ impl ProductRuntimeManager {
             config_content.map(Arc::<str>::from),
             source,
             latency_seed,
+            snapshot,
         )
     }
 
@@ -457,7 +482,11 @@ fn reload_prepared_product_runtime_with_config_content(
     config_content: Option<Arc<str>>,
     source: &str,
     latency_seed: &[Value],
+    snapshot: Option<&ProductRuntimeApplySnapshot>,
 ) -> Result<RuntimeStartOutcome, String> {
+    let _lifecycle = lifecycle
+        .lock()
+        .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
     let config = Arc::clone(prepared.config());
     let desired_identity = prepared.transition_identity();
     if inner
@@ -465,9 +494,6 @@ fn reload_prepared_product_runtime_with_config_content(
         .map_err(|_| "runtime policy lock poisoned")?
         .network_policy_paused
     {
-        let _lifecycle = lifecycle
-            .lock()
-            .map_err(|_| "runtime lifecycle lock poisoned")?;
         let mut state = inner.lock().map_err(|_| "runtime policy lock poisoned")?;
         if !state.network_policy_paused || state.runtime.is_some() {
             return Err(
@@ -487,26 +513,21 @@ fn reload_prepared_product_runtime_with_config_content(
         let state = inner
             .lock()
             .map_err(|_| "product runtime manager lock poisoned".to_owned())?;
-        // Host state can change while `wan_interface: auto` and the rest of
-        // the configuration remain identical. A recovery request must replace
-        // the physical runtime, not take the metadata-only NoChange path.
-        match (state.runtime.as_ref(), state.config.as_deref()) {
-            (Some(_), _) if source == PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE => {
-                RuntimeTransitionClass::KernelRebind
-            }
-            (Some(_), Some(active)) => classify_runtime_transition(
-                active,
-                state.transition_identity,
-                &config,
-                desired_identity,
-            ),
-            (None, _) | (Some(_), None) => RuntimeTransitionClass::KernelRebind,
+        let transition = if let Some(snapshot) = snapshot {
+            snapshot.transition_for_activation(&state)?
+        } else {
+            prepared.transition_from(&state)
+        };
+        // Android can change the WAN while its auto configuration remains the same.
+        if source == PRODUCT_RUNTIME_INTERFACE_RECOVERY_SOURCE && state.runtime.is_some() {
+            RuntimeTransitionClass::KernelRebind
+        } else {
+            transition
         }
     };
     match transition {
         RuntimeTransitionClass::NoChange | RuntimeTransitionClass::ProcessRestart => {
             publish_runtime_metadata_transition(
-                lifecycle,
                 inner,
                 config,
                 config_content,
@@ -517,7 +538,6 @@ fn reload_prepared_product_runtime_with_config_content(
         }
         RuntimeTransitionClass::GenerationSwap if !product_runtime_fake_start_enabled() => {
             publish_resident_runtime_generation(
-                lifecycle,
                 inner,
                 prepared,
                 config_content,
@@ -528,7 +548,6 @@ fn reload_prepared_product_runtime_with_config_content(
         }
         RuntimeTransitionClass::GenerationSwap | RuntimeTransitionClass::KernelRebind => {
             replace_prepared_product_runtime_with_config_content(
-                lifecycle,
                 inner,
                 prepared,
                 config_content,
@@ -575,7 +594,6 @@ fn record_runtime_publication(state: &mut ProductRuntimeState) {
 
 #[allow(clippy::too_many_arguments)]
 fn publish_resident_runtime_generation(
-    lifecycle: &Arc<Mutex<()>>,
     inner: &Arc<Mutex<ProductRuntimeState>>,
     prepared: PreparedProductRuntime,
     config_content: Option<Arc<str>>,
@@ -585,9 +603,6 @@ fn publish_resident_runtime_generation(
 ) -> Result<RuntimeStartOutcome, String> {
     let config = Arc::clone(prepared.config());
     let resident = prepared.into_resident_generation()?;
-    let _lifecycle = lifecycle
-        .lock()
-        .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
     ensure_cleanup_allows_start_for_inner(inner)?;
     let (runtime, preserve_dns_cache, latency_seed) = {
         let state = inner
@@ -596,7 +611,11 @@ fn publish_resident_runtime_generation(
         let preserve_dns_cache = state
             .config
             .as_ref()
-            .is_some_and(|active| active.dns == config.dns);
+            .is_some_and(|active| active.dns == config.dns)
+            && state
+                .transition_identity
+                .map(|identity| identity.geodata_input_version)
+                == desired_identity.map(|identity| identity.geodata_input_version);
         let live_latency_seed = state
             .runtime
             .as_ref()
@@ -651,7 +670,6 @@ fn publish_resident_runtime_generation(
 
 #[allow(clippy::too_many_arguments)]
 fn publish_runtime_metadata_transition(
-    lifecycle: &Arc<Mutex<()>>,
     inner: &Arc<Mutex<ProductRuntimeState>>,
     config: Arc<Config>,
     config_content: Option<Arc<str>>,
@@ -659,9 +677,6 @@ fn publish_runtime_metadata_transition(
     transition: RuntimeTransitionClass,
     source: &str,
 ) -> Result<RuntimeStartOutcome, String> {
-    let _lifecycle = lifecycle
-        .lock()
-        .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
     ensure_cleanup_allows_start_for_inner(inner)?;
     let mut state = inner
         .lock()
@@ -692,7 +707,6 @@ fn publish_runtime_metadata_transition(
 
 #[allow(clippy::too_many_arguments)]
 fn replace_prepared_product_runtime_with_config_content(
-    lifecycle: &Arc<Mutex<()>>,
     inner: &Arc<Mutex<ProductRuntimeState>>,
     prepared: PreparedProductRuntime,
     config_content: Option<Arc<str>>,
@@ -702,9 +716,6 @@ fn replace_prepared_product_runtime_with_config_content(
 ) -> Result<RuntimeStartOutcome, String> {
     let config = Arc::clone(prepared.config());
     let desired_identity = prepared.transition_identity();
-    let _lifecycle = lifecycle
-        .lock()
-        .map_err(|_| "product runtime lifecycle lock poisoned".to_owned())?;
     ensure_cleanup_allows_start_for_inner(inner)?;
     let (
         previous_runtime,
@@ -759,7 +770,9 @@ fn replace_prepared_product_runtime_with_config_content(
     let dns_config_unchanged = previous_config
         .as_ref()
         .map(|previous| previous.dns == config.dns)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && previous_transition_identity.map(|identity| identity.geodata_input_version)
+            == desired_identity.map(|identity| identity.geodata_input_version);
     let dns_reload_plan = dae_runtime_control::ReloadDnsCachePlan::decide(
         dns_config_unchanged,
         previous_dns_reload_snapshot.is_some(),
@@ -860,6 +873,13 @@ fn replace_prepared_product_runtime_with_config_content(
             Ok(RuntimeStartOutcome { report })
         }
         Err(start_err) => {
+            let restored_transition_identity = previous_transition_identity.map(|mut identity| {
+                if let Some(desired) = desired_identity {
+                    identity.geodata_input_version = desired.geodata_input_version;
+                }
+                identity
+            });
+            let geo_changed = restored_transition_identity != previous_transition_identity;
             let should_restore = inner
                 .lock()
                 .map(|inner| inner.lifecycle_epoch == lifecycle_epoch)
@@ -870,7 +890,11 @@ fn replace_prepared_product_runtime_with_config_content(
                         previous,
                         "restore",
                         &latency_seed,
-                        previous_dns_reload_snapshot.clone(),
+                        if geo_changed {
+                            None
+                        } else {
+                            previous_dns_reload_snapshot.clone()
+                        },
                     )
                 })
             } else {
@@ -898,7 +922,7 @@ fn replace_prepared_product_runtime_with_config_content(
                         inner.runtime = Some(runtime);
                         inner.config = previous_config.clone();
                         inner.config_content = previous_config_content.clone();
-                        inner.transition_identity = previous_transition_identity;
+                        inner.transition_identity = restored_transition_identity;
                         inner.process_baseline_config = previous_process_baseline_config.clone();
                         inner.runtime_started_at = previous_runtime_started_at.clone();
                         inner.last_report = Some(Arc::new(report));
@@ -918,6 +942,11 @@ fn replace_prepared_product_runtime_with_config_content(
                     }
                 });
             let mut message = match restored {
+                Some(true) if geo_changed => {
+                    format!(
+                        "{start_err}\nrestore: rebuilt previous config against the current Geo assets"
+                    )
+                }
                 Some(true) => {
                     format!("{start_err}\nrestore: restored previous product runtime")
                 }

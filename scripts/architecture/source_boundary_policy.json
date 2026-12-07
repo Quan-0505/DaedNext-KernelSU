@@ -14,7 +14,7 @@
       "tests": 0
     },
     "dae-product-geodata": {
-      "production": 3600,
+      "production": 3609,
       "tests": 0
     },
     "dae-product-http": {
@@ -26,16 +26,16 @@
       "tests": 311
     },
     "dae-product-runtime": {
-      "production": 6800,
-      "tests": 278
+      "production": 6849,
+      "tests": 310
     },
     "dae-product-subscription": {
       "production": 7800,
       "tests": 35
     },
     "dae-daemon": {
-      "production": 50814,
-      "tests": 23730
+      "production": 50958,
+      "tests": 24192
     },
     "dae-outbound": {
       "production": 9255,
@@ -46,28 +46,28 @@
       "tests": 172
     },
     "dae-outbound-quic": {
-      "production": 5898,
-      "tests": 740
+      "production": 6028,
+      "tests": 978
     },
     "dae-outbound-stream": {
       "production": 26000,
       "tests": 245
     },
     "dae-resident-dataplane": {
-      "production": 33363,
-      "tests": 36553
+      "production": 33545,
+      "tests": 36761
     },
     "dae-resident-transport": {
-      "production": 36258,
-      "tests": 8693
+      "production": 37834,
+      "tests": 10508
     },
     "dae-resident-tcp": {
       "production": 14295,
-      "tests": 850
+      "tests": 886
     },
     "dae-resident-udp": {
-      "production": 13912,
-      "tests": 2465
+      "production": 14136,
+      "tests": 2592
     },
     "dae-resident-dns": {
       "production": 20904,
@@ -76,15 +76,18 @@
   },
   "counting": "production means non-test-named Rust LOC, including inline tests, comments and blanks; overlapping subtrees are not summed",
   "baseline_date": "2026-09-05",
+  "resident_admission_rationale": "2026-12-02: account for the measured resident TCP and UDP admission implementation and regression-test growth without additional allowance.",
+  "resident_idle_buffer_rationale": "2026-12-03: account for relay buffer release, AnyTLS frame preservation, and UDP queue regression coverage at measured line counts.",
+  "allocator_reclaim_rationale": "2026-12-04: account for measured growth from bounded reclaim retries, activity diagnostics, and allocator threshold regression coverage.",
   "rationale": "Freeze reviewed baseline with at most 5% growth; preserve stricter existing limits; never rebase automatically in CI.",
   "subtrees": {
     "crates/dae-daemon/src/daed_product": {
-      "production": 20300,
-      "tests": 17699
+      "production": 20302,
+      "tests": 18096
     },
     "crates/dae-daemon/src/production_runtime_owner": {
       "production": 17646,
-      "tests": 4139
+      "tests": 4190
     }
   },
   "dns_audit_regression_rationale": "2026-10-17: account only for new DNS audit regression test lines; production limits unchanged.",
@@ -99,5 +102,8 @@
   "host_attach_identity_rationale": "2026-11-03: account only for measured 55-line test overage for exact physical-role identity and real listener-cookie ordering assertions; production budgets unchanged.",
   "listener_startup_failure_rationale": "2026-11-03: account only for measured test overages from real startup listener snapshot/corruption failure, exact rollback and foreign resource preservation regressions; no extra growth allowance or production budget changes.",
   "listener_duplicate_slot_rationale": "2026-11-03: account only for measured test growth covering live same-type replacement of every resident listener slot and paired TCP/UDP cookie consistency; production budgets unchanged, no extra growth allowance.",
-  "resident_worker_park_regression_rationale": "2026-11-17: account only for production allocator adapter and distinct scheduler park/unpark wiring regression tests; no production limit changes or spare test allowance."
+  "resident_worker_park_regression_rationale": "2026-11-17: account only for production allocator adapter and distinct scheduler park/unpark wiring regression tests; no production limit changes or spare test allowance.",
+  "direct_udp_receive_buffer_rationale": "2026-11-24: cover the measured 13-line overage after adding 18 inline buffer reuse test lines and removing three runtime lines.",
+  "stale_native_pins_rationale": "2026-11-25: account for the measured 51-line test overage covering TC filters on omitted interfaces, obsolete retry markers and pending cleanup.",
+  "allocator_test_isolation_rationale": "2026-11-25: account for the measured test overages from isolating process-wide allocator state in daemon library tests."
 }

@@ -2,6 +2,8 @@ use super::*;
 use dae_outbound_stream::vless::VlessEncryptedStream;
 use tokio::io::AsyncWriteExt;
 
+type VlessXudpEncryptedIo = VlessEncryptedStream<Box<dyn VlessCarrierIo>>;
+
 async fn write_vless_encrypted_xhttp_bytes(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     payload: &[u8],
@@ -24,7 +26,9 @@ async fn write_vless_encrypted_xhttp_bytes(
 #[derive(Default)]
 pub(in crate::udp) struct VlessXudpStreamSession {
     client: Option<UdpSharedIo<AsyncResidentTlsClient>>,
-    encrypted: Option<UdpSharedIo<VlessEncryptedStream<AsyncResidentTlsClient>>>,
+    encrypted: Option<UdpSharedIo<VlessXudpEncryptedIo>>,
+    shared_mux: Option<UdpSharedIo<VlessMuxLogicalStream>>,
+    plain_mux: bool,
     key: Option<[u8; 16]>,
     uuid_sent: bool,
     response_header_seen: bool,
@@ -37,10 +41,42 @@ pub(in crate::udp) struct VlessXudpStreamSession {
 }
 
 impl VlessXudpStreamSession {
+    pub(super) fn bind_target(&mut self, target: SocketAddr) -> Result<(), String> {
+        self.fixed_target.bind(target, "VLESS XUDP stream")
+    }
+
+    pub(super) fn without_vision() -> Self {
+        Self {
+            plain_mux: true,
+            ..Self::default()
+        }
+    }
+
+    fn request_frame(&mut self, frame: Vec<u8>, key: [u8; 16]) -> Vec<u8> {
+        if self.plain_mux {
+            frame
+        } else {
+            vision_padding_block(
+                &frame,
+                VISION_COMMAND_CONTINUE,
+                key,
+                &mut self.uuid_sent,
+                false,
+            )
+        }
+    }
+
     pub(super) fn begin_dns_send(
         &mut self,
         payload: &[u8],
     ) -> Result<Option<ProxyDnsUdpSend>, String> {
+        if let Some(stream) = self.shared_mux.as_mut() {
+            return Ok(Some(ProxyDnsUdpSend::stream(
+                stream.share()?,
+                vless_mux_datagram_frame(payload)?,
+                false,
+            )));
+        }
         if self.client.is_none() && self.encrypted.is_none() {
             return Ok(None);
         }
@@ -48,13 +84,7 @@ impl VlessXudpStreamSession {
             .key
             .ok_or_else(|| "VLESS XUDP key missing".to_owned())?;
         let frame = xudp_keep_frame(payload)?;
-        let block = vision_padding_block(
-            &frame,
-            VISION_COMMAND_CONTINUE,
-            key,
-            &mut self.uuid_sent,
-            false,
-        );
+        let block = self.request_frame(frame, key);
         if let Some(encrypted) = self.encrypted.as_mut() {
             Ok(Some(ProxyDnsUdpSend::stream(
                 encrypted.share()?,
@@ -79,15 +109,34 @@ impl VlessXudpStreamSession {
         original_dst: SocketAddr,
         payload: &[u8],
     ) -> Result<UdpExchangeResult, String> {
-        if binding.execution().protocol != ResidentProtocolShape::VlessVision {
-            return Err(
-                "VLESS Vision XUDP stream executor requires an official Vision flow; other admitted VLESS UDP shapes use their own executor"
-                    .to_owned(),
-            );
+        let protocol = binding.execution().protocol;
+        if (!self.plain_mux && protocol != ResidentProtocolShape::VlessVision)
+            || (self.plain_mux && protocol != ResidentProtocolShape::VlessMux)
+        {
+            return Err("VLESS XUDP executor received an incompatible execution plan".to_owned());
         }
         let proxy = binding.plan();
-        self.fixed_target
-            .bind(original_dst, "VLESS Vision XUDP stream")?;
+        let allow_udp443 = proxy.vless_mux.is_some_and(|mux| {
+            mux.udp443 == Some(dae_outbound_core::vless::mux::VlessUdp443Policy::Allow)
+        });
+        if original_dst.port() == 443
+            && !allow_udp443
+            && (self.plain_mux
+                || proxy.flow == dae_outbound_core::vless::contract::XTLS_RPRX_VISION)
+        {
+            return Err(if self.plain_mux {
+                "VLESS mux rejected UDP/443 by its default XUDP policy"
+            } else {
+                "VLESS Vision rejected UDP/443 (use xtls-rprx-vision-udp443 to allow it)"
+            }
+            .to_owned());
+        }
+        self.bind_target(original_dst)?;
+        if proxy.requires_vless_xudp_owner() {
+            return self
+                .exchange_shared_mux(binding, original_dst, payload)
+                .await;
+        }
         let key = match self.key {
             Some(key) => key,
             None => {
@@ -102,20 +151,13 @@ impl VlessXudpStreamSession {
         // and record counters instead of renegotiating a new stream.
         if self.client.is_none() && self.encrypted.is_none() {
             let frame = xudp_new_frame(original_dst, payload)?;
-            let mut client =
-                open_async_resident_tls_client_with_binding(binding, proxy.mptcp).await?;
-            self.tls_underlay = Some(async_resident_tls_underlay_name(&client));
             let mut request =
                 packet::request_header(&key, &proxy.flow, "tcp", XUDP_MUX_TARGET, true, &[])
                     .map_err(|err| format!("build VLESS Vision XUDP mux request header: {err}"))?;
-            request.extend_from_slice(&vision_padding_block(
-                &frame,
-                VISION_COMMAND_CONTINUE,
-                key,
-                &mut self.uuid_sent,
-                false,
-            ));
+            request.extend_from_slice(&self.request_frame(frame, key));
             if let Some(encryption) = proxy.vless_encryption()? {
+                let (client, underlay) = open_vless_carrier(binding, proxy.mptcp, None).await?;
+                self.tls_underlay = Some(underlay);
                 let mut encrypted = VlessEncryptedStream::handshake(client, encryption)
                     .await
                     .map_err(|err| format!("VLESS Encryption XUDP handshake: {err}"))?;
@@ -127,6 +169,9 @@ impl VlessXudpStreamSession {
                 .await?;
                 self.encrypted = Some(encrypted.into());
             } else {
+                let mut client =
+                    open_async_resident_tls_client_with_binding(binding, proxy.mptcp).await?;
+                self.tls_underlay = Some(async_resident_tls_underlay_name(&client));
                 write_async_tls_plain_all(
                     &mut client,
                     &request,
@@ -137,13 +182,7 @@ impl VlessXudpStreamSession {
             }
         } else {
             let frame = xudp_keep_frame(payload)?;
-            let block = vision_padding_block(
-                &frame,
-                VISION_COMMAND_CONTINUE,
-                key,
-                &mut self.uuid_sent,
-                false,
-            );
+            let block = self.request_frame(frame, key);
             if let Some(encrypted) = self.encrypted.as_mut() {
                 write_vless_xudp_encrypted_bytes(
                     encrypted,
@@ -171,6 +210,37 @@ impl VlessXudpStreamSession {
         }
     }
 
+    async fn exchange_shared_mux(
+        &mut self,
+        binding: &ResidentProxyBinding,
+        target: SocketAddr,
+        payload: &[u8],
+    ) -> Result<UdpExchangeResult, String> {
+        check_vless_mux_datagram_len(payload)?;
+        if let Some(stream) = self.shared_mux.as_mut() {
+            let packet = vless_udp_length_frame(payload)?;
+            write_vless_xudp_encrypted_bytes(stream, &packet, "write VLESS mux datagram").await?;
+        } else {
+            let deadline = dae_runtime_control::AbsoluteDeadline::from_now(
+                std::time::Instant::now(),
+                RESIDENT_UDP_RESPONSE_TIMEOUT,
+            );
+            let stream = acquire_vless_mux_datagram_stream(
+                binding.clone(),
+                target,
+                Bytes::copy_from_slice(payload),
+                deadline,
+            )
+            .await?;
+            self.tls_underlay = Some(stream.tls_underlay());
+            self.shared_mux = Some(stream.into());
+        }
+        Ok(self
+            .poll_response()
+            .await?
+            .unwrap_or_else(|| self.pending_response_result()))
+    }
+
     pub(super) async fn poll_response(&mut self) -> Result<Option<UdpExchangeResult>, String> {
         self.read_response(UdpStreamReadMode::ReadyOnly).await
     }
@@ -186,12 +256,18 @@ impl VlessXudpStreamSession {
         if let Some(payload) = self.try_pop_response_payload()? {
             return Ok(Some(self.response_result(payload)));
         }
-        if self.client.is_none() && self.encrypted.is_none() && mode.waits_for_readiness() {
+        if self.client.is_none()
+            && self.encrypted.is_none()
+            && self.shared_mux.is_none()
+            && mode.waits_for_readiness()
+        {
             return std::future::pending().await;
         }
         self.response_read_buffer.resize(2048, 0);
         let read_buffer = &mut self.response_read_buffer;
-        let read = if let Some(encrypted) = self.encrypted.as_mut() {
+        let read = if let Some(stream) = self.shared_mux.as_mut() {
+            read_udp_stream_once(stream, read_buffer, mode, "read VLESS mux datagram").await?
+        } else if let Some(encrypted) = self.encrypted.as_mut() {
             read_udp_stream_once(
                 encrypted,
                 read_buffer,
@@ -222,6 +298,17 @@ impl VlessXudpStreamSession {
     }
 
     fn try_pop_response_payload(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.shared_mux.is_some() {
+            let Some(head) = self.response_plaintext.first_chunk::<2>() else {
+                return Ok(None);
+            };
+            let length = usize::from(u16::from_be_bytes(*head));
+            if self.response_plaintext.len() < length + 2 {
+                return Ok(None);
+            }
+            self.response_plaintext.drain(..2);
+            return Ok(Some(self.response_plaintext.drain(..length).collect()));
+        }
         let key = match self.key {
             Some(key) => key,
             None => return Ok(None),
@@ -249,18 +336,22 @@ impl VlessXudpStreamSession {
                 }
                 self.response_plaintext.drain(..header_len);
                 self.response_header_seen = true;
-                self.response_unpadder = Some(VisionUnpadder::new(key));
                 continue;
             }
             if self.response_plaintext.is_empty() {
                 return Ok(None);
             }
-            let unpadder = self
-                .response_unpadder
-                .get_or_insert_with(|| VisionUnpadder::new(key));
-            let payload = unpadder.consume(&self.response_plaintext)?;
-            self.response_plaintext.clear();
-            self.response_xudp_payload.extend(payload);
+            if self.plain_mux {
+                self.response_xudp_payload
+                    .append(&mut self.response_plaintext);
+            } else {
+                let unpadder = self
+                    .response_unpadder
+                    .get_or_insert_with(|| VisionUnpadder::new(key));
+                let payload = unpadder.consume(&self.response_plaintext)?;
+                self.response_plaintext.clear();
+                self.response_xudp_payload.extend(payload);
+            }
         }
     }
 
@@ -268,7 +359,7 @@ impl VlessXudpStreamSession {
         UdpExchangeResult::new(payload, "vless-xudp")
             .with_tls_underlay(self.tls_underlay.unwrap_or("standard-tls"))
             .with_session_executor("tokio-stream-session")
-            .with_underlay_reuse("tls-stream-reused")
+            .with_underlay_reuse(self.underlay_reuse_label())
             .with_session_fixed_target(self.fixed_target)
     }
 
@@ -276,10 +367,23 @@ impl VlessXudpStreamSession {
         UdpExchangeResult::pending_response("vless-xudp")
             .with_tls_underlay(self.tls_underlay.unwrap_or("standard-tls"))
             .with_session_executor("tokio-stream-session")
-            .with_underlay_reuse("tls-stream-reused")
+            .with_underlay_reuse(self.underlay_reuse_label())
+    }
+
+    fn underlay_reuse_label(&self) -> &'static str {
+        if self.shared_mux.is_some() {
+            "shared-mux-carrier"
+        } else if self.tls_underlay == Some("none") {
+            "tcp-stream-reused"
+        } else {
+            "tls-stream-reused"
+        }
     }
 
     pub(super) async fn shutdown(&mut self) {
+        if let Some(mut stream) = self.shared_mux.take() {
+            let _ = stream.shutdown().await;
+        }
         if let Some(encrypted) = self.encrypted.as_mut() {
             let _ = encrypted.shutdown().await;
         }
@@ -422,7 +526,10 @@ impl VlessXhttpH2UdpSession {
         original_dst: SocketAddr,
         payload: &[u8],
     ) -> Result<UdpExchangeResult, String> {
-        if binding.execution().protocol != ResidentProtocolShape::VlessStandard {
+        if !matches!(
+            binding.execution().protocol,
+            ResidentProtocolShape::VlessStandard | ResidentProtocolShape::VlessMux
+        ) {
             return Err(
                 "VLESS xHTTP UDP uses the standard VLESS UDP-over-stream command; flow must be empty"
                     .to_owned(),
@@ -884,6 +991,21 @@ impl VlessXhttpH3UdpSession {
     pub(super) async fn shutdown(&mut self) {
         self.inner.shutdown().await;
     }
+}
+
+fn check_vless_mux_datagram_len(payload: &[u8]) -> Result<(), String> {
+    if payload.len() > dae_outbound_stream::mux::MUX_MAX_DATAGRAM_BYTES {
+        return Err(format!(
+            "VLESS mux datagram payload too large: {} bytes",
+            payload.len()
+        ));
+    }
+    Ok(())
+}
+
+fn vless_mux_datagram_frame(payload: &[u8]) -> Result<Vec<u8>, String> {
+    check_vless_mux_datagram_len(payload)?;
+    vless_udp_length_frame(payload)
 }
 
 pub fn vless_udp_length_frame(payload: &[u8]) -> Result<Vec<u8>, String> {

@@ -5,9 +5,10 @@ use super::{
 };
 use aes::Aes256;
 use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
-use aes_gcm::aead::{Aead, AeadInPlace};
-use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
+use boring::aead::{AeadCtx, Algorithm};
+use foreign_types::ForeignType;
 use getrandom::fill as random_fill;
+use std::future::Future;
 use std::io::{self, Error, ErrorKind, Result};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -23,6 +24,7 @@ const MAX_RECORD_PAYLOAD: usize = 16 * 1024;
 const RECORD_HEADER_LEN: usize = 5;
 const AEAD_TAG_LEN: usize = 16;
 const MAX_RECORD_LEN: usize = 16_640;
+const RECORD_BUFFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_NONCE: [u8; 12] = [0xff; 12];
 const SERVER_PFS_RESPONSE_LEN: usize = 1088 + 32 + 16;
 
@@ -113,21 +115,50 @@ impl<const N: usize> Drop for SecretArray<N> {
     }
 }
 
-#[derive(Clone)]
-enum AeadState {
-    Aes(Aes256Gcm, [u8; 12]),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AeadAlgorithm {
+    Aes,
+    ChaCha,
+}
+
+impl AeadAlgorithm {
+    fn preferred() -> Self {
+        // Keep the existing wire AEAD preference. Either algorithm is
+        // supported by the record and handshake codecs.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+        {
+            return Self::Aes;
+        }
+        Self::ChaCha
+    }
+}
+
+struct AeadState {
+    cipher: AeadCtx,
+    algorithm: AeadAlgorithm,
+    nonce: [u8; 12],
 }
 
 impl AeadState {
-    fn new(context: &[u8], key_material: &[u8]) -> Self {
-        let mut key = derive_key_bytes(context, key_material);
-        // Xray-core's VLESS Encryption server currently constructs its record
-        // AEAD with AES enabled. Keep the client on the same wire choice; the
-        // AES implementation itself uses the platform's accelerated backend
-        // when available.
-        let cipher = Aes256Gcm::new_from_slice(&key).expect("VLESS AES-256 key length");
-        cleanse_secret(&mut key);
-        Self::Aes(cipher, [0; 12])
+    fn new(algorithm: AeadAlgorithm, context: &[u8], key_material: &[u8]) -> Result<Self> {
+        let key = SecretArray::from(derive_key_bytes(context, key_material));
+        let backend = match algorithm {
+            AeadAlgorithm::Aes => Algorithm::aes_256_gcm(),
+            AeadAlgorithm::ChaCha => Algorithm::chacha20_poly1305(),
+        };
+        let cipher = AeadCtx::new(&backend, &key[..], AEAD_TAG_LEN)
+            .map_err(|_| io_other("VLESS Encryption could not initialize AEAD"))?;
+        Ok(Self {
+            cipher,
+            algorithm,
+            nonce: [0; 12],
+        })
+    }
+
+    fn algorithm(&self) -> AeadAlgorithm {
+        self.algorithm
     }
 
     fn nonce_next(nonce: &mut [u8; 12]) -> [u8; 12] {
@@ -141,95 +172,154 @@ impl AeadState {
     }
 
     fn seal_next(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Aes(cipher, nonce) => cipher
-                .encrypt(
-                    AesNonce::from_slice(&Self::nonce_next(nonce)),
-                    aes_gcm::aead::Payload {
-                        msg: plaintext,
-                        aad,
-                    },
-                )
-                .map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "VLESS Encryption AES seal failed")
-                }),
-        }
+        let mut ciphertext = Vec::new();
+        self.seal_next_append(plaintext, aad, &mut ciphertext)?;
+        Ok(ciphertext)
     }
 
-    fn open_next(&mut self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Aes(cipher, nonce) => cipher
-                .decrypt(
-                    AesNonce::from_slice(&Self::nonce_next(nonce)),
-                    aes_gcm::aead::Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "VLESS Encryption AES open failed")
-                }),
-        }
-    }
-
-    fn seal_next_in_place(
+    fn seal_next_append(
         &mut self,
-        buffer: &mut Vec<u8>,
-        payload_offset: usize,
+        plaintext: &[u8],
         aad: &[u8],
+        output: &mut Vec<u8>,
     ) -> Result<()> {
-        let tag = match self {
-            Self::Aes(cipher, nonce) => cipher
-                .encrypt_in_place_detached(
-                    AesNonce::from_slice(&Self::nonce_next(nonce)),
-                    aad,
-                    &mut buffer[payload_offset..],
-                )
-                .map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "VLESS Encryption AES seal failed")
-                })?,
+        let nonce = Self::nonce_next(&mut self.nonce);
+        let length = plaintext.len() + AEAD_TAG_LEN;
+        output.reserve(length);
+        let slot = &mut output.spare_capacity_mut()[..length];
+        let mut written = 0;
+        // SAFETY: The reserved output is writable for `length` bytes and does not
+        // overlap the inputs. BoringSSL initializes the reported bytes on success.
+        let ok = unsafe {
+            boring_sys::EVP_AEAD_CTX_seal(
+                self.cipher.as_ptr(),
+                slot.as_mut_ptr().cast(),
+                &mut written,
+                slot.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                plaintext.as_ptr(),
+                plaintext.len(),
+                aad.as_ptr(),
+                aad.len(),
+            )
         };
-        buffer.extend_from_slice(&tag);
+        if ok != 1 || written != length {
+            let _ = boring::error::ErrorStack::get();
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "VLESS Encryption seal failed",
+            ));
+        }
+        // SAFETY: The successful seal initialized exactly `written` spare bytes.
+        unsafe { output.set_len(output.len() + written) };
         Ok(())
     }
 
+    fn open_next(&mut self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let nonce = Self::nonce_next(&mut self.nonce);
+        self.open_with_nonce(&nonce, ciphertext, aad)
+    }
+
     fn open_next_in_place(&mut self, ciphertext: &mut Vec<u8>, aad: &[u8]) -> Result<()> {
-        let payload_len = ciphertext
-            .len()
+        let nonce = Self::nonce_next(&mut self.nonce);
+        self.open_in_place(&nonce, ciphertext, aad)
+    }
+
+    fn payload_len(record_len: usize) -> Result<usize> {
+        record_len
             .checked_sub(AEAD_TAG_LEN)
-            .ok_or_else(|| io_other("VLESS Encryption record is shorter than its AEAD tag"))?;
-        let tag = aes_gcm::Tag::clone_from_slice(&ciphertext[payload_len..]);
-        let plaintext = &mut ciphertext[..payload_len];
-        match self {
-            Self::Aes(cipher, nonce) => cipher
-                .decrypt_in_place_detached(
-                    AesNonce::from_slice(&Self::nonce_next(nonce)),
-                    aad,
-                    plaintext,
-                    &tag,
-                )
-                .map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "VLESS Encryption AES open failed")
-                })?,
-        }
+            .ok_or_else(|| io_other("VLESS Encryption record is shorter than its AEAD tag"))
+    }
+
+    fn open_in_place(
+        &mut self,
+        nonce: &[u8; 12],
+        ciphertext: &mut Vec<u8>,
+        aad: &[u8],
+    ) -> Result<()> {
+        let payload_len = Self::payload_len(ciphertext.len())?;
+        let (payload, tag) = ciphertext.split_at_mut(payload_len);
+        self.cipher
+            .open_in_place_mut(nonce, payload, tag, aad)
+            .map_err(|_| io_other("VLESS Encryption open failed"))?;
         ciphertext.truncate(payload_len);
         Ok(())
     }
 
-    fn open_with_nonce(&self, nonce: &[u8; 12], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Aes(cipher, _) => cipher
-                .decrypt(
-                    AesNonce::from_slice(nonce),
-                    aes_gcm::aead::Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "VLESS Encryption AES open failed")
-                }),
+    fn open_with_nonce(
+        &mut self,
+        nonce: &[u8; 12],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut plaintext = ciphertext.to_vec();
+        self.open_in_place(nonce, &mut plaintext, aad)?;
+        Ok(plaintext)
+    }
+
+    fn open_next_into(
+        &mut self,
+        ciphertext: &[u8],
+        aad: &[u8],
+        output: &mut ReadBuf<'_>,
+    ) -> Result<()> {
+        let length = Self::payload_len(ciphertext.len())?;
+        let nonce = Self::nonce_next(&mut self.nonce);
+        let (ciphertext, tag) = ciphertext.split_at(length);
+        // SAFETY: The destination has room for the full record and is disjoint
+        // from the inputs. BoringSSL writes but does not read the destination.
+        let ok = unsafe {
+            let slot = &mut output.unfilled_mut()[..length];
+            boring_sys::EVP_AEAD_CTX_open_gather(
+                self.cipher.as_ptr(),
+                slot.as_mut_ptr().cast(),
+                nonce.as_ptr(),
+                nonce.len(),
+                ciphertext.as_ptr(),
+                ciphertext.len(),
+                tag.as_ptr(),
+                tag.len(),
+                aad.as_ptr(),
+                aad.len(),
+            )
+        };
+        if ok != 1 {
+            let _ = boring::error::ErrorStack::get();
+            return Err(io_other("VLESS Encryption open failed"));
         }
+        // SAFETY: Authentication succeeded and BoringSSL initialized the output.
+        unsafe { output.assume_init(length) };
+        output.advance(length);
+        Ok(())
+    }
+
+    fn open_record(
+        &mut self,
+        ciphertext: &mut Vec<u8>,
+        header: &[u8],
+        key_material: &[u8],
+        output: &mut ReadBuf<'_>,
+    ) -> Result<()> {
+        let payload_len = Self::payload_len(ciphertext.len())?;
+        let next_cipher = if self.nonce == MAX_NONCE {
+            let mut context = Vec::with_capacity(header.len() + ciphertext.len());
+            context.extend_from_slice(header);
+            context.extend_from_slice(ciphertext);
+            Some(Self::new(self.algorithm(), &context, key_material)?)
+        } else {
+            None
+        };
+        if payload_len <= output.remaining() {
+            self.open_next_into(ciphertext, header, output)?;
+            ciphertext.clear();
+        } else {
+            self.open_next_in_place(ciphertext, header)?;
+        }
+        if let Some(next_cipher) = next_cipher {
+            *self = next_cipher;
+        }
+        Ok(())
     }
 }
 
@@ -285,6 +375,76 @@ impl Drop for AesCtr {
     }
 }
 
+#[derive(Default)]
+struct VisionRecordHeaderMask {
+    header: [u8; RECORD_HEADER_LEN],
+    filled: usize,
+    body_remaining: usize,
+}
+
+impl VisionRecordHeaderMask {
+    fn apply(&mut self, ctr: &mut AesCtr, mut bytes: &mut [u8], decode: bool) {
+        while !bytes.is_empty() {
+            let skip = self.body_remaining.min(bytes.len());
+            self.body_remaining -= skip;
+            bytes = &mut bytes[skip..];
+            if bytes.is_empty() {
+                break;
+            }
+
+            let count = (RECORD_HEADER_LEN - self.filled).min(bytes.len());
+            let (header_bytes, rest) = bytes.split_at_mut(count);
+            let header = &mut self.header[self.filled..self.filled + count];
+            if decode {
+                ctr.apply(header_bytes);
+            }
+            header.copy_from_slice(header_bytes);
+            if !decode {
+                ctr.apply(header_bytes);
+            }
+            self.filled += count;
+            if self.filled == RECORD_HEADER_LEN {
+                if self.header[..3] == [23, 3, 3] {
+                    self.body_remaining =
+                        u16::from_be_bytes([self.header[3], self.header[4]]).into();
+                }
+                self.filled = 0;
+            }
+            bytes = rest;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vision_random_record_mask_survives_fragmented_headers_and_bodies() {
+    let mut plain = Vec::new();
+    for (len, byte) in [(29, 9), (41, 11)] {
+        plain.extend_from_slice(&[23, 3, 3, 0, len]);
+        plain.extend(std::iter::repeat_n(byte, usize::from(len)));
+    }
+    // Vision continues the same CTR position after skipping the AEAD layer.
+    let mut writer = AesCtr::new(b"test", &[7; 16]);
+    let mut reader = AesCtr::new(b"test", &[7; 16]);
+    writer.apply(&mut [0; 15]);
+    reader.apply(&mut [0; 15]);
+    let mut encoded = plain.clone();
+    let mut write_mask = VisionRecordHeaderMask::default();
+    for part in encoded.chunks_mut(3) {
+        write_mask.apply(&mut writer, part, false);
+    }
+    assert_ne!(encoded[..5], plain[..5]);
+    assert_ne!(encoded[34..39], plain[34..39]);
+    assert_eq!(encoded[5..34], plain[5..34]);
+    assert_eq!(encoded[39..], plain[39..]);
+
+    let mut read_mask = VisionRecordHeaderMask::default();
+    for part in encoded.chunks_mut(7) {
+        read_mask.apply(&mut reader, part, true);
+    }
+    assert_eq!(encoded, plain);
+}
+
 #[derive(Debug)]
 enum ReadState {
     ServerRandom {
@@ -320,10 +480,14 @@ pub struct VlessEncryptedStream<S> {
     read_state: ReadState,
     read_plain: Vec<u8>,
     read_plain_offset: usize,
+    record_buffer_idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    waiting_on_record: bool,
     vision_raw_read_handoff_requested: bool,
     vision_raw_read_handoff_active: bool,
     vision_raw_write_handoff_requested: bool,
     vision_raw_write_handoff_active: bool,
+    vision_read_header_mask: VisionRecordHeaderMask,
+    vision_write_header_mask: VisionRecordHeaderMask,
     used_cached_ticket_identity: Option<[u8; 32]>,
     client: VlessEncryptionClient,
 }
@@ -340,7 +504,8 @@ where
         random_fill(&mut iv).map_err(|error| io_other(error.to_string()))?;
         let (relays, nfs_key) = build_relays(spec, &iv)?;
         let iv_and_relays_len = 16 + relays.len();
-        let mut nfs_aead = AeadState::new(&iv, &nfs_key);
+        let algorithm = AeadAlgorithm::preferred();
+        let mut nfs_aead = AeadState::new(algorithm, &iv, &nfs_key)?;
         let mut prewrite = Vec::new();
         let read_state;
         let mut read_aead: Option<AeadState> = None;
@@ -363,7 +528,7 @@ where
                 let encrypted_ticket = nfs_aead.seal_next(&ticket.ticket, &[])?;
                 prefix.extend_from_slice(&encrypted_ticket);
                 prewrite = prefix;
-                let write_aead = AeadState::new(&encrypted_ticket, &united_key);
+                let write_aead = AeadState::new(algorithm, &encrypted_ticket, &united_key)?;
                 if spec.mode.random_records() {
                     write_ctr = Some(AesCtr::new(&united_key, &iv));
                 }
@@ -384,10 +549,14 @@ where
                     read_state,
                     read_plain: Vec::new(),
                     read_plain_offset: 0,
+                    record_buffer_idle: None,
+                    waiting_on_record: false,
                     vision_raw_read_handoff_requested: false,
                     vision_raw_read_handoff_active: false,
                     vision_raw_write_handoff_requested: false,
                     vision_raw_write_handoff_active: false,
+                    vision_read_header_mask: VisionRecordHeaderMask::default(),
+                    vision_write_header_mask: VisionRecordHeaderMask::default(),
                     used_cached_ticket_identity: Some(ticket_identity),
                     client,
                 });
@@ -494,8 +663,8 @@ where
         pfs_key[32..].copy_from_slice(x25519_secret.as_bytes());
         united_key.extend_from_slice(&*pfs_key);
         united_key.extend_from_slice(&nfs_key);
-        let write_aead = AeadState::new(&pfs_public, &united_key);
-        let mut peer_aead = AeadState::new(&peer_pfs_plain, &united_key);
+        let write_aead = AeadState::new(algorithm, &pfs_public, &united_key)?;
+        let mut peer_aead = AeadState::new(algorithm, &peer_pfs_plain, &united_key)?;
 
         let mut encrypted_ticket = [0_u8; 32];
         inner.read_exact(&mut encrypted_ticket).await?;
@@ -547,10 +716,14 @@ where
             read_state,
             read_plain: Vec::new(),
             read_plain_offset: 0,
+            record_buffer_idle: None,
+            waiting_on_record: false,
             vision_raw_read_handoff_requested: false,
             vision_raw_read_handoff_active: false,
             vision_raw_write_handoff_requested: false,
             vision_raw_write_handoff_active: false,
+            vision_read_header_mask: VisionRecordHeaderMask::default(),
+            vision_write_header_mask: VisionRecordHeaderMask::default(),
             used_cached_ticket_identity: None,
             client,
         })
@@ -564,11 +737,8 @@ where
         self.client.spec.mode
     }
 
-    /// Switch the Vision transport from VLESS Encryption records to the
-    /// underlying TLS stream after the server's direct command. Xray keeps the
-    /// outer TLS security layer but deliberately bypasses the VLESS record
-    /// wrapper at this point; retaining the wrapper would interpret raw TLS
-    /// records as VLESS ciphertext and produce BAD_RECORD_MAC.
+    /// Bypass the VLESS AEAD record layer after Vision's direct command.
+    /// In random mode Xray continues masking the inner TLS record headers.
     pub fn request_vision_raw_read_handoff(&mut self) {
         self.vision_raw_read_handoff_requested = true;
     }
@@ -623,9 +793,18 @@ where
             .reserve(RECORD_HEADER_LEN + payload.len() + AEAD_TAG_LEN);
         self.pending_write.extend_from_slice(&header);
         let payload_offset = self.pending_write.len();
-        self.pending_write.extend_from_slice(payload);
+        let reset = self.write_aead.nonce == MAX_NONCE;
         self.write_aead
-            .seal_next_in_place(&mut self.pending_write, payload_offset, &header)?;
+            .seal_next_append(payload, &header, &mut self.pending_write)?;
+        // Xray rekeys from the record that wrapped the nonce to zero, before
+        // applying any random-mode header camouflage.
+        if reset {
+            self.write_aead = AeadState::new(
+                self.write_aead.algorithm(),
+                &self.pending_write[record_start..],
+                &self.united_key,
+            )?;
+        }
         if let Some(ctr) = &mut self.write_ctr {
             ctr.apply(&mut self.pending_write[record_start..payload_offset]);
         }
@@ -661,18 +840,66 @@ fn cached_ticket_identity(ticket: &VlessEncryptionTicket) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-impl<S> AsyncRead for VlessEncryptedStream<S>
+impl<S> VlessEncryptedStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    fn poll_read(
+    fn poll_record_buffer_idle(&mut self, cx: &mut Context<'_>) {
+        let read_drained = self.read_plain_offset >= self.read_plain.len();
+        let write_drained = self.pending_offset >= self.pending_write.len();
+        if !(read_drained && self.read_plain.capacity() != 0
+            || write_drained && self.pending_write.capacity() != 0)
+        {
+            self.waiting_on_record = false;
+            return;
+        }
+        if !self.waiting_on_record {
+            let deadline = tokio::time::Instant::now() + RECORD_BUFFER_IDLE_TIMEOUT;
+            match self.record_buffer_idle.as_mut() {
+                Some(timer) => timer.as_mut().reset(deadline),
+                None => {
+                    self.record_buffer_idle = Some(Box::pin(tokio::time::sleep_until(deadline)))
+                }
+            }
+            self.waiting_on_record = true;
+        }
+        if self
+            .record_buffer_idle
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+        {
+            if read_drained {
+                self.read_plain = Vec::new();
+                self.read_plain_offset = 0;
+            }
+            if write_drained {
+                self.pending_write = Vec::new();
+                self.pending_offset = 0;
+            }
+            self.waiting_on_record = false;
+        }
+    }
+
+    fn poll_read_record(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         target: &mut ReadBuf<'_>,
     ) -> Poll<Result<()>> {
         self.as_mut().get_mut().activate_vision_raw_read_handoff();
         if self.vision_raw_read_handoff_active && self.read_plain_offset >= self.read_plain.len() {
-            return Pin::new(&mut self.inner).poll_read(cx, target);
+            let this = self.as_mut().get_mut();
+            let before = target.filled().len();
+            let result = Pin::new(&mut this.inner).poll_read(cx, target);
+            if matches!(&result, Poll::Ready(Ok(())))
+                && let Some(ctr) = &mut this.read_ctr
+            {
+                this.vision_read_header_mask
+                    .apply(ctr, &mut target.filled_mut()[before..], true);
+            }
+            return result;
         }
         if self.read_plain_offset < self.read_plain.len() {
             let remaining = &self.read_plain[self.read_plain_offset..];
@@ -710,7 +937,11 @@ where
                                 self.read_state = ReadState::ServerRandom { buffer, filled };
                                 continue;
                             }
-                            let aead = AeadState::new(&buffer, &self.united_key);
+                            let aead = AeadState::new(
+                                self.write_aead.algorithm(),
+                                &buffer,
+                                &self.united_key,
+                            )?;
                             self.read_aead = Some(aead);
                             if self.client.spec.mode.random_records() {
                                 self.read_ctr = Some(AesCtr::new(&self.united_key, &buffer));
@@ -860,11 +1091,19 @@ where
                                 };
                                 continue;
                             }
-                            let plaintext = self
+                            let stream = &mut *self;
+                            let plaintext = stream
                                 .read_aead
                                 .as_mut()
                                 .ok_or_else(|| io_other("VLESS Encryption peer AEAD missing"))
-                                .and_then(|aead| aead.open_next_in_place(&mut buffer, &header));
+                                .and_then(|aead| {
+                                    aead.open_record(
+                                        &mut buffer,
+                                        &header,
+                                        &stream.united_key,
+                                        target,
+                                    )
+                                });
                             match plaintext {
                                 Ok(()) => {
                                     self.read_plain = buffer;
@@ -883,8 +1122,8 @@ where
                                         let copied = self.read_plain.len().min(target.remaining());
                                         target.put_slice(&self.read_plain[..copied]);
                                         self.read_plain_offset = copied;
-                                        return Poll::Ready(Ok(()));
                                     }
+                                    return Poll::Ready(Ok(()));
                                 }
                                 Err(error) => return Poll::Ready(Err(error)),
                             }
@@ -893,6 +1132,22 @@ where
                 }
             }
         }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessEncryptedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        target: &mut ReadBuf<'_>,
+    ) -> Poll<Result<()>> {
+        let result = self.as_mut().poll_read_record(cx, target);
+        if result.is_pending() {
+            self.poll_record_buffer_idle(cx);
+        } else {
+            self.waiting_on_record = false;
+        }
+        result
     }
 }
 
@@ -905,10 +1160,7 @@ where
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<Result<usize>> {
-        self.as_mut().get_mut().activate_vision_raw_write_handoff();
-        if self.vision_raw_write_handoff_active {
-            return Pin::new(&mut self.inner).poll_write(cx, input);
-        }
+        self.waiting_on_record = false;
         while self.pending_offset < self.pending_write.len() {
             let this = self.as_mut().get_mut();
             let pending = &this.pending_write[this.pending_offset..];
@@ -930,7 +1182,15 @@ where
         self.pending_offset = 0;
         self.as_mut().get_mut().activate_vision_raw_write_handoff();
         if self.vision_raw_write_handoff_active {
-            return Pin::new(&mut self.inner).poll_write(cx, input);
+            let this = self.as_mut().get_mut();
+            if let Some(ctr) = &mut this.write_ctr {
+                let take = input.len().min(MAX_RECORD_PAYLOAD);
+                this.pending_write.extend_from_slice(&input[..take]);
+                this.vision_write_header_mask
+                    .apply(ctr, &mut this.pending_write, false);
+                return Poll::Ready(Ok(take));
+            }
+            return Pin::new(&mut this.inner).poll_write(cx, input);
         }
         if input.is_empty() {
             return Poll::Ready(Ok(0));
@@ -943,10 +1203,6 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.as_mut().get_mut().activate_vision_raw_write_handoff();
-        if self.vision_raw_write_handoff_active {
-            return Pin::new(&mut self.inner).poll_flush(cx);
-        }
         while self.pending_offset < self.pending_write.len() {
             let this = self.as_mut().get_mut();
             let pending = &this.pending_write[this.pending_offset..];
@@ -969,10 +1225,6 @@ where
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.as_mut().get_mut().activate_vision_raw_write_handoff();
-        if self.vision_raw_write_handoff_active {
-            return Pin::new(&mut self.inner).poll_shutdown(cx);
-        }
         match self.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -1153,12 +1405,14 @@ mod tests {
         );
     }
 
-    fn test_stream(inner: ChunkedIo, read_state: ReadState) -> VlessEncryptedStream<ChunkedIo> {
+    fn test_stream<S>(inner: S, read_state: ReadState) -> VlessEncryptedStream<S> {
         let client = test_client();
         VlessEncryptedStream {
             inner,
-            write_aead: AeadState::new(b"fixture-write", &[0x11; 32]),
-            read_aead: Some(AeadState::new(b"fixture-read", &[0x22; 32])),
+            write_aead: AeadState::new(AeadAlgorithm::Aes, b"fixture-write", &[0x11; 32]).unwrap(),
+            read_aead: Some(
+                AeadState::new(AeadAlgorithm::Aes, b"fixture-read", &[0x22; 32]).unwrap(),
+            ),
             united_key: SecretVec::from(vec![0x33; 64]),
             write_ctr: None,
             read_ctr: None,
@@ -1168,13 +1422,82 @@ mod tests {
             read_state,
             read_plain: Vec::new(),
             read_plain_offset: 0,
+            record_buffer_idle: None,
+            waiting_on_record: false,
             vision_raw_read_handoff_requested: false,
             vision_raw_read_handoff_active: false,
             vision_raw_write_handoff_requested: false,
             vision_raw_write_handoff_active: false,
+            vision_read_header_mask: VisionRecordHeaderMask::default(),
+            vision_write_header_mask: VisionRecordHeaderMask::default(),
             used_cached_ticket_identity: None,
             client,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn record_idle_releases_drained_storage_and_preserves_partial_records() {
+        fn header() -> ReadState {
+            ReadState::Header {
+                buffer: [0; RECORD_HEADER_LEN],
+                filled: 0,
+            }
+        }
+        let mut writer = test_stream(ChunkedIo::new(Vec::new(), usize::MAX), ReadState::Eof);
+        let first = vec![0x56; MAX_RECORD_PAYLOAD];
+        writer.write_all(&first).await.unwrap();
+        writer.flush().await.unwrap();
+        let second_offset = writer.inner.writes.len();
+        writer.write_all(b"record after idle").await.unwrap();
+        writer.flush().await.unwrap();
+        let wire = writer.inner.writes;
+
+        let (io, mut peer) = tokio::io::duplex(wire.len());
+        let mut reader = test_stream(io, header());
+        reader.read_aead =
+            Some(AeadState::new(AeadAlgorithm::Aes, b"fixture-write", &[0x11; 32]).unwrap());
+        reader.write_all(b"before idle").await.unwrap();
+        reader.flush().await.unwrap();
+        let split = second_offset + RECORD_HEADER_LEN + 1;
+        peer.write_all(&wire[..split]).await.unwrap();
+        let mut output = vec![0; first.len()];
+        reader.read_exact(&mut output).await.unwrap();
+        assert_eq!(output, first);
+        assert!(reader.pending_write.capacity() > 0);
+
+        let mut received = [0; b"record after idle".len()];
+        assert!(
+            tokio::time::timeout(
+                RECORD_BUFFER_IDLE_TIMEOUT + Duration::from_secs(1),
+                reader.read_exact(&mut received),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(reader.read_plain.capacity(), 0);
+        assert_eq!(reader.pending_write.capacity(), 0);
+        assert!(matches!(reader.read_state, ReadState::Body { .. }));
+        reader.write_all(b"still pending").await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                RECORD_BUFFER_IDLE_TIMEOUT + Duration::from_secs(1),
+                reader.read_exact(&mut received),
+            )
+            .await
+            .is_err()
+        );
+        assert!(reader.pending_offset < reader.pending_write.len());
+        peer.write_all(&wire[split..]).await.unwrap();
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"record after idle");
+
+        reader.flush().await.unwrap();
+        let mut peer_reader = test_stream(peer, header());
+        peer_reader.read_aead =
+            Some(AeadState::new(AeadAlgorithm::Aes, b"fixture-write", &[0x11; 32]).unwrap());
+        let mut output = [0; b"before idlestill pending".len()];
+        peer_reader.read_exact(&mut output).await.unwrap();
+        assert_eq!(&output, b"before idlestill pending");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1199,7 +1522,8 @@ mod tests {
             stream.write_all(&payload).await.unwrap();
             stream.flush().await.unwrap();
             let wire = stream.into_inner().writes;
-            let mut aead = AeadState::new(b"fixture-write", &[0x11; 32]);
+            let mut aead =
+                AeadState::new(AeadAlgorithm::Aes, b"fixture-write", &[0x11; 32]).unwrap();
             let mut cursor = 0;
             let mut recovered = Vec::new();
             let mut records = 0;
@@ -1225,22 +1549,121 @@ mod tests {
     }
 
     #[test]
-    fn record_aead_in_place_matches_allocating_wire_and_open() {
-        let payload = b"in-place-record-payload";
+    fn record_aead_matches_rustcrypto_and_authenticates_before_advancing_read_buf() {
+        use aes_gcm::aead::{Aead, Payload};
+        use std::mem::MaybeUninit;
+
+        let payload = b"out-of-place-record-payload";
         let aad = [23, 3, 3, 0, (payload.len() + AEAD_TAG_LEN) as u8];
-        let mut allocating = AeadState::new(b"fixture", &[0x11; 32]);
-        let expected = allocating.seal_next(payload, &aad).unwrap();
+        let key = derive_key_bytes(b"fixture", &[0x11; 32]);
+        let nonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for algorithm in [AeadAlgorithm::Aes, AeadAlgorithm::ChaCha] {
+            let input = Payload {
+                msg: payload,
+                aad: &aad,
+            };
+            let expected = match algorithm {
+                AeadAlgorithm::Aes => {
+                    aes_gcm::Aes256Gcm::new((&key).into()).encrypt((&nonce).into(), input)
+                }
+                AeadAlgorithm::ChaCha => chacha20poly1305::ChaCha20Poly1305::new((&key).into())
+                    .encrypt((&nonce).into(), input),
+            }
+            .unwrap();
+            let make = || AeadState::new(algorithm, b"fixture", &[0x11; 32]).unwrap();
 
-        let mut in_place = AeadState::new(b"fixture", &[0x11; 32]);
-        let mut encoded = vec![0xaa, 0xbb];
-        encoded.extend_from_slice(payload);
-        in_place.seal_next_in_place(&mut encoded, 2, &aad).unwrap();
-        assert_eq!(&encoded[2..], expected);
+            let mut encoded = vec![0xaa, 0xbb];
+            make()
+                .seal_next_append(payload, &aad, &mut encoded)
+                .unwrap();
+            assert_eq!(&encoded[2..], expected);
 
-        let mut opener = AeadState::new(b"fixture", &[0x11; 32]);
-        let mut ciphertext = expected;
-        opener.open_next_in_place(&mut ciphertext, &aad).unwrap();
-        assert_eq!(ciphertext, payload);
+            let mut storage = [MaybeUninit::uninit(); 64];
+            let mut output = ReadBuf::uninit(&mut storage);
+            output.put_slice(b"prefix");
+            make().open_next_into(&expected, &aad, &mut output).unwrap();
+            assert_eq!(&output.filled()[6..], payload);
+
+            let mut corrupted = expected.clone();
+            *corrupted.last_mut().unwrap() ^= 1;
+            assert!(
+                make()
+                    .open_next_into(&corrupted, &aad, &mut output)
+                    .is_err()
+            );
+            assert_eq!(output.filled().len(), 6 + payload.len());
+
+            let mut ciphertext = expected;
+            make().open_next_in_place(&mut ciphertext, &aad).unwrap();
+            assert_eq!(ciphertext, payload);
+        }
+    }
+
+    #[test]
+    fn short_record_is_rejected_before_advancing_nonce_or_output() {
+        let mut aead = AeadState::new(AeadAlgorithm::Aes, b"fixture", &[0x11; 32]).unwrap();
+        let mut storage = [0_u8; 32];
+        let mut output = ReadBuf::new(&mut storage);
+        output.put_slice(b"prefix");
+        for length in [0, AEAD_TAG_LEN - 1] {
+            let mut ciphertext = vec![0; length];
+            let error = aead
+                .open_next_into(&ciphertext, &[], &mut output)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "VLESS Encryption record is shorter than its AEAD tag"
+            );
+            let error = aead
+                .open_record(&mut ciphertext, &[], &[0x11; 32], &mut output)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "VLESS Encryption record is shorter than its AEAD tag"
+            );
+            assert_eq!(aead.nonce, [0; 12]);
+            assert_eq!(output.filled(), b"prefix");
+            assert_eq!(ciphertext, vec![0; length]);
+        }
+    }
+
+    #[tokio::test]
+    async fn nonce_wrap_rekeys_both_directions_from_the_encrypted_record() {
+        for algorithm in [AeadAlgorithm::Aes, AeadAlgorithm::ChaCha] {
+            let initial = || AeadState::new(algorithm, b"fixture-write", &[0x11; 32]).unwrap();
+            let mut writer = test_stream(ChunkedIo::new(Vec::new(), usize::MAX), ReadState::Eof);
+            writer.write_aead = initial();
+            writer.write_aead.nonce = MAX_NONCE;
+            writer.write_all(b"wrapping record").await.unwrap();
+            writer.write_all(b"record after reset").await.unwrap();
+            writer.flush().await.unwrap();
+
+            let wire = writer.into_inner().writes;
+            let first_record_len = RECORD_HEADER_LEN + b"wrapping record".len() + AEAD_TAG_LEN;
+            let (first_record, next_record) = wire.split_at(first_record_len);
+            let (next_header, next_ciphertext) = next_record.split_at(RECORD_HEADER_LEN);
+            let mut independently_rekeyed =
+                AeadState::new(algorithm, first_record, &[0x33; 64]).unwrap();
+            assert_eq!(
+                independently_rekeyed
+                    .open_next(next_ciphertext, next_header)
+                    .unwrap(),
+                b"record after reset",
+            );
+
+            let state = ReadState::Header {
+                buffer: [0; RECORD_HEADER_LEN],
+                filled: 0,
+            };
+            let mut reader = test_stream(ChunkedIo::new(wire, 7), state);
+            let mut read_aead = initial();
+            read_aead.nonce = MAX_NONCE;
+            reader.read_aead = Some(read_aead);
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"wrapping recordrecord after reset");
+            assert_eq!(reader.read_aead.unwrap().nonce[11], 1);
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub enum ResidentStreamWrapperPlan {
     Xhttp(ResidentXhttpHttpVersion),
     FrameStream,
     QuicStream,
+    Mkcp,
     SimpleObfsHttp,
     SimpleObfsTls,
     LegacyObfs,
@@ -25,7 +26,9 @@ impl ResidentStreamWrapperPlan {
     pub(super) fn from_proxy(proxy: &ResidentProxyPlan) -> Self {
         match proxy.handler {
             ResidentProxyProtocolPlan::AnyTlsTcpTls { .. } => return Self::FrameStream,
-            ResidentProxyProtocolPlan::VlessMuxTcpTls { .. } => return Self::Mux,
+            ResidentProxyProtocolPlan::VlessMuxTcpTls { .. } if proxy.vless_tcp_mux_enabled() => {
+                return Self::Mux;
+            }
             ResidentProxyProtocolPlan::Hysteria2QuicTcp { .. }
             | ResidentProxyProtocolPlan::TuicQuicTcp { .. }
             | ResidentProxyProtocolPlan::JuicityQuicTcp { .. } => return Self::QuicStream,
@@ -54,8 +57,12 @@ impl ResidentStreamWrapperPlan {
             "grpc" => Self::Grpc,
             "h2" => Self::H2,
             "meek" => Self::Meek,
+            "hysteria" if proxy.vless_hysteria.is_some() => Self::QuicStream,
+            "mkcp" => Self::Mkcp,
             "xhttp" => Self::Xhttp(if proxy.tls == "reality" {
                 ResidentXhttpHttpVersion::H2
+            } else if proxy.tls == "none" {
+                ResidentXhttpHttpVersion::H1
             } else {
                 ResidentXhttpHttpVersion::from_tls_alpn(&proxy.alpn)
             }),
@@ -77,6 +84,7 @@ impl ResidentStreamWrapperPlan {
             Self::Xhttp(_) => "xhttp",
             Self::FrameStream => "frame-stream",
             Self::QuicStream => "quic-stream",
+            Self::Mkcp => "mkcp",
             Self::SimpleObfsHttp => "simple-obfs-http",
             Self::SimpleObfsTls => "simple-obfs-tls",
             Self::LegacyObfs => "legacy-obfs",

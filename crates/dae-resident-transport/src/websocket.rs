@@ -5,12 +5,13 @@ use dae_outbound_stream::websocket::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::AsyncVlessTlsClient;
+use crate::{AsyncPrefixedStream, AsyncVlessTlsClient, open_proxy_tcp_stream_with_binding};
 use crate::{
     HttpHeadRead, HttpHeadReadOptions, SpawnedLogicalStream, read_http_head,
     write_all_vectored_header_payload,
 };
 use dae_resident_core::RESIDENT_CONNECT_TIMEOUT;
+use dae_resident_model::{ResidentProxyBinding, ResidentStreamWrapperPlan};
 
 mod async_payload;
 mod duplex_control;
@@ -24,6 +25,33 @@ pub use framing::RESIDENT_WEBSOCKET_MAX_MESSAGE_BYTES;
 pub use framing::WebSocketBinaryFrameDecoder;
 
 pub const RESIDENT_WEBSOCKET_RELAY_BUFFER_SIZE: usize = 16 * 1024;
+
+pub async fn open_plain_vless_tcp_stream(
+    binding: &ResidentProxyBinding,
+    mptcp: bool,
+    wrapper: ResidentStreamWrapperPlan,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, String> {
+    let mut stream = open_proxy_tcp_stream_with_binding(binding, mptcp).await?;
+    let options = HttpUpgradeOptions::new(&binding.stream_host, &binding.stream_path);
+    match wrapper {
+        ResidentStreamWrapperPlan::None => Ok(tokio_util::either::Either::Left(
+            AsyncPrefixedStream::new(Vec::new(), stream),
+        )),
+        ResidentStreamWrapperPlan::WebSocket => {
+            let leftover = websocket_handshake_over_async_stream(&mut stream, &options).await?;
+            Ok(tokio_util::either::Either::Right(
+                spawn_websocket_payload_stream(stream, leftover),
+            ))
+        }
+        ResidentStreamWrapperPlan::HttpUpgrade => {
+            let leftover = httpupgrade_handshake_over_async_stream(&mut stream, &options).await?;
+            Ok(tokio_util::either::Either::Left(AsyncPrefixedStream::new(
+                leftover, stream,
+            )))
+        }
+        _ => Err("unsupported plain VLESS TCP wrapper".to_owned()),
+    }
+}
 
 pub async fn websocket_handshake_over_resident_tls_async(
     client: &mut AsyncVlessTlsClient,
@@ -209,6 +237,7 @@ where
     let (control_tx, mut control_rx) = websocket_control_channel();
     let upload = async {
         let mut buffer = [0_u8; RESIDENT_WEBSOCKET_RELAY_BUFFER_SIZE];
+        let mut upload_closed = false;
         loop {
             tokio::select! {
                 biased;
@@ -222,12 +251,14 @@ where
                         "VLESS Encryption websocket",
                     ).await?;
                 }
-                read = logical_read.read(&mut buffer) => {
+                read = logical_read.read(&mut buffer), if !upload_closed => {
                     let read = read.map_err(|error| {
                         format!("read VLESS Encryption websocket logical stream: {error}")
                     })?;
                     if read == 0 {
-                        return Ok(());
+                        // WebSocket Close also ends the peer's download direction.
+                        upload_closed = true;
+                        continue;
                     }
                     write_websocket_binary_frame_in_place_to_async_stream(
                         &mut client_write,
@@ -269,9 +300,6 @@ where
                     logical_write.write_all(payload).await.map_err(|error| {
                         format!("write VLESS Encryption websocket logical stream: {error}")
                     })?;
-                    logical_write.flush().await.map_err(|error| {
-                        format!("flush VLESS Encryption websocket logical stream: {error}")
-                    })?;
                 }
             }
             queue_websocket_control_responses(
@@ -298,6 +326,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn logical_upload_eof_keeps_websocket_download_open() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let mut stream = spawn_websocket_payload_stream(client, Vec::new());
+            stream.write_all(b"request").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut frame = [0; 13];
+            peer.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame[0..2], [0x82, 0x87]);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+            peer.write_all(b"\x82\x05first\x89\x01!").await.unwrap();
+            let mut first = [0; 5];
+            stream.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"first");
+            let mut pong = [0; 7];
+            peer.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[..2], [0x8a, 0x81]);
+            assert_eq!(pong[6] ^ pong[2], b'!');
+
+            peer.write_all(b"\x82\x06second").await.unwrap();
+            let mut second = [0; 6];
+            stream.read_exact(&mut second).await.unwrap();
+            assert_eq!(&second, b"second");
+            drop(stream);
+            assert_eq!(peer.read(&mut frame).await.unwrap(), 0);
+        })
+        .await
+        .expect("WebSocket stalled after logical upload EOF");
+    }
+
+    #[tokio::test]
+    async fn websocket_payload_driver_propagates_upload_write_failure() {
+        let (upload, peer_read) = tokio::io::duplex(1024);
+        let (download, _peer_write) = tokio::io::simplex(1024);
+        drop(peer_read);
+        let (_, upload) = tokio::io::split(upload);
+        let mut stream =
+            spawn_websocket_payload_stream(tokio::io::join(download, upload), Vec::new());
+        stream.write_all(b"request").await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_u8())
+            .await
+            .expect("WebSocket driver waited for the response after the upload write failed")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("write VLESS Encryption websocket frame"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn in_place_websocket_writer_preserves_binary_payload() {

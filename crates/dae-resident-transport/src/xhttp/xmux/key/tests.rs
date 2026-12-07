@@ -81,6 +81,8 @@ fn test_proxy(endpoint: &ResidentXhttpEndpointPlan) -> ResidentProxyPlan {
         xhttp_mode: endpoint.mode,
         xhttp_settings: endpoint.settings.clone(),
         xhttp_xmux: Some(xmux(9)),
+        vless_mux: None,
+        vless_hysteria: None,
         tls: if endpoint.reality.is_some() {
             "reality".to_owned()
         } else {
@@ -219,11 +221,13 @@ fn system_ca_snapshot_partitions_security_and_session_identity() {
     let first_ca = XhttpSystemCaIdentity {
         path: "/etc/ssl/first.pem".to_owned(),
         sha256: "11".repeat(32),
+        trust_metadata_sha256: None,
         certificate_count: 10,
     };
     let second_ca = XhttpSystemCaIdentity {
         path: "/etc/ssl/second.pem".to_owned(),
         sha256: "22".repeat(32),
+        trust_metadata_sha256: None,
         certificate_count: 11,
     };
     let first_security = security_identity(&endpoint, None, None, Some(first_ca.clone()));
