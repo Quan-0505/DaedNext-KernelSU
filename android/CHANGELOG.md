@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.0-alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9（本地待验收）
+## v0.1.0-alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9（本地待发布）
 
 - 同步 DaeNext `work/boringssl` 至 `3d55a5fe`，整合原生 rtnetlink、TLS/证书、内存回收、准入控制、传输批处理与 DNS 更新。
 - 纳入 Manager 0.1.19 的配置历史、网络诊断与连接、DNS、分流检查工具。
