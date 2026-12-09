@@ -21,7 +21,7 @@
 
 > 当前版本处于 **alpha 测试阶段**。兼容性以已验证的设备、系统和实测范围为准。
 
-当前版本 **alpha12 / Manager 0.1.19 / 核心 3.1.0-android-ksu.9**。同步 DaeNext 上游 60 个提交，缩减 Android eBPF 映射表，加上 DNS 规则干跑、直连 TCP 计数修正，以及原生诊断和分流工具。KernelSU 已在一加 13 上通过标准 ZIP 安装、整机重启和 Wi-Fi／5G 往返。见 [网络工具说明](android/docs/INSPECTOR.md) 和 [实测记录](android/docs/VALIDATION.md)。
+当前版本 **alpha13 / Manager 0.1.20 / 核心 3.1.0-android-ksu.9**。在 alpha12 已验证核心的基础上，原生 Manager 新增离线零依赖的「扫码添加节点 / 订阅」能力（Camera2 实时扫码、手电筒、零存储权限相册识图，自动区分节点链接与订阅地址）。见 [管理器说明](android/manager/README.md)、[网络工具说明](android/docs/INSPECTOR.md) 和 [实测记录](android/docs/VALIDATION.md)。
 
 ## 项目简介
 
@@ -60,7 +60,7 @@ DaedNext-KernelSU 将 [DaeNext](https://github.com/ksong008/DaeNext) 的 Rust �
 | 内核能力 | 当前要求内核 5.17+，并具备兼容的 eBPF/TC、BTF、veth 与网络命名空间能力；版本达标仍须通过实际加载、挂载及流量验证。 |
 | 已验证设备 | 一加 13 / PJZ110，Android 17 / SDK 37。 |
 | 已验证内核 | `6.6.118-android15` AGKI，SELinux Enforcing。 |
-| 当前发布版本 | 安装包 `v0.1.0-alpha12`，Manager `0.1.19`，核心 `3.1.0-android-ksu.9`。 |
+| 当前发布版本 | 安装包 `v0.1.0-alpha13`，Manager `0.1.20`，核心 `3.1.0-android-ksu.9`。 |
 
 alpha12 在一加 13 上实测通过标准 KernelSU ZIP 安装、蜂窝冷启动和 Wi-Fi／5G 往返，保留账户、配置、节点、订阅和 Wi-Fi 策略。测试覆盖 IPv4／IPv6 直连、仅 IPv4 的海外代理，以及 WireGuard IPv6 内网访问。
 
@@ -72,14 +72,14 @@ alpha12 在一加 13 上实测通过标准 KernelSU ZIP 安装、蜂窝冷启动
 
 从 [Latest Release](https://github.com/Quan-0505/DaedNext-KernelSU/releases/latest) 下载 ARM64 ZIP，在 KernelSU 管理器中选择本地安装，完成后重启。
 
-当前发布安装包：[`DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip)。Release 提供模块 ZIP 与独立 APK 两个附件。
+当前发布安装包：[`DaedNext-KernelSU-v0.1.0-alpha13-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha13/DaedNext-KernelSU-v0.1.0-alpha13-arm64.zip)。Release 提供模块 ZIP 与独立 APK 两个附件。
 
-独立 App：[DaedNext-Manager-v0.1.19.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-Manager-v0.1.19.apk)。同一个 ZIP 内也包含 `manager/DaedNext-Manager.apk`。解压安装后，在 **KernelSU → 超级用户** 中允许 **DaedNext**，即可通过 App 管理现有模块。原有账户、节点、订阅和 Wi-Fi 名单直接保留；App 不会自动安装。详见 [Android 管理器说明](android/manager/README.md)。
+独立 App：[DaedNext-Manager-v0.1.20.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha13/DaedNext-Manager-v0.1.20.apk)。同一个 ZIP 内也包含 `manager/DaedNext-Manager.apk`。解压安装后，在 **KernelSU → 超级用户** 中允许 **DaedNext**，即可通过 App 管理现有模块。原有账户、节点、订阅和 Wi-Fi 名单直接保留；App 不会自动安装。详见 [Android 管理器说明](android/manager/README.md)。
 
 | 附件 | SHA-256 |
 | --- | --- |
-| ARM64 模块 ZIP | `c8b6392df63f0920fa069c9ab09ec4e1f8818fd069491d4382faacfdc9b3638e` |
-| Manager APK | `6605f7a831aa15857256785a42687b79a8906a5e3a66f41e72119b3eff38b2aa` |
+| ARM64 模块 ZIP | `c415f0c5514cb6aea3fd3064dd48d8e8f6fd7b1482f6a10dc66447dd20592ef2` |
+| Manager APK | `4131d1ff845d5cd606461050d72d02da5755a728a1e5a88ee78de5736320298d` |
 
 安装前停止其他透明代理核心或 VPN，避免重复接管流量。模块包含冲突检测，但不能代替对其他代理状态的检查。
 

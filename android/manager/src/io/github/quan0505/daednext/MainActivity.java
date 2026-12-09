@@ -46,6 +46,7 @@ public final class MainActivity extends Activity {
     private Appearance appearance;
     private int ink, muted, background, card, border, accent;
     private final String[] pages = {"仪表盘", "节点", "订阅", "智联", "设置", "配置", "群组", "DNS", "路由", "资源", "运行概况"};
+    private static final int REQ_QR_SCAN = 204;
     private static final int[] RESOURCE_PAGES={5,7,8,6,1,2};
     private static final String[] RESOURCE_NAMES={"配置","DNS","路由","群组","节点","订阅"};
     private static final String[] RESOURCE_HINTS={"运行参数与探测","上游解析与查询分流","规则顺序与流量出口","候选节点与优选策略","独立与订阅节点","订阅来源与自动更新"};
@@ -359,8 +360,43 @@ public final class MainActivity extends Activity {
         title.addView(new NavIconView(this,resourceIcon(index),resourceColor(index)),new LinearLayout.LayoutParams(dp(27),dp(27)));
         TextView name=text(L10n.tr(RESOURCE_NAMES[index])+L10n.tr("管理"),22,ink);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.leftMargin=dp(12);title.addView(name,p);hint(c,note);
     }
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_QR_SCAN && resultCode == RESULT_OK && data != null) {
+            String raw = data.getStringExtra(QrScanActivity.EXTRA_RESULT);
+            if (raw != null && !raw.trim().isEmpty()) handleScanResult(raw.trim());
+        }
+    }
+    private void openQrScanner(String mode) {
+        if (busy) return;
+        Intent intent = new Intent(this, QrScanActivity.class);
+        intent.putExtra(QrScanActivity.EXTRA_MODE, mode);
+        startActivityForResult(intent, REQ_QR_SCAN);
+    }
+    private void handleScanResult(String raw) {
+        ScanPayload payload = ScanPayload.parse(raw);
+        if (payload.kind == ScanPayload.KIND_NODES) {
+            importNodes(payload.joinedNodes());
+            return;
+        }
+        if (payload.kind == ScanPayload.KIND_SUBSCRIPTION) {
+            subscriptionForm(null, payload.suggestedName, payload.subscriptionUrl);
+            return;
+        }
+        String preview = raw.length() > 160 ? raw.substring(0, 160) + "…" : raw;
+        new AlertDialog.Builder(this)
+            .setTitle(L10n.tr("未识别为标准节点或订阅"))
+            .setMessage(L10n.tr("扫码内容：\n") + preview + L10n.tr("\n\n请选择导入方式："))
+            .setPositiveButton(L10n.tr("作为节点导入"), (d, w) -> importNodes(raw))
+            .setNeutralButton(L10n.tr("作为订阅添加"), (d, w) -> subscriptionForm(null, "", raw))
+            .setNegativeButton(L10n.tr("取消"), null)
+            .show();
+    }
     private void loadResourceHub(){
-        TextView introduction=text(L10n.tr("配置、解析与出口，一处管理。"),13,muted);introduction.setPadding(dp(3),dp(1),dp(3),dp(18));content.addView(introduction);
+        TextView introduction=text(L10n.tr("配置、解析与出口，一处管理。"),13,muted);introduction.setPadding(dp(3),dp(1),dp(3),dp(12));content.addView(introduction);
+        LinearLayout scanCard=card(L10n.tr("扫码快速添加"));
+        hint(scanCard,L10n.tr("支持相机扫码或相册识图，自动区分节点链接与订阅地址。"));
+        button(scanCard,L10n.tr("扫码添加节点 / 订阅"),true,()->openQrScanner("auto"));
         LinearLayout gridRow=null;
         for(int i=0;i<RESOURCE_NAMES.length;i++){
             if(i%2==0){gridRow=row();gridRow.setGravity(Gravity.TOP);content.addView(gridRow);}
@@ -380,8 +416,8 @@ public final class MainActivity extends Activity {
     private void loadNodes() {
         resourceHeading(4,L10n.tr("查看协议与延迟，管理独立和订阅节点。"));
         LinearLayout tools=card("");hint(tools,L10n.tr("导入节点、查看延迟，使用策略组管理代理出口。"));
-        paired(tools,L10n.tr("导入节点链接"),this::importNodes,L10n.tr("策略组"),()->openWorkspace(6));
-        button(tools,L10n.tr("节点批量操作"),false,()->inspector("nodes"));
+        paired(tools,L10n.tr("扫码导入"),()->openQrScanner("nodes"),L10n.tr("导入节点链接"),()->importNodes(""));
+        paired(tools,L10n.tr("节点批量操作"),()->inspector("nodes"),L10n.tr("策略组"),()->openWorkspace(6));
         button(tools,L10n.tr("刷新节点 / 延迟"),false,()->showPage(1));
         task(L10n.tr("正在读取节点…"),()->{
             JSONArray all=items(api.get("nodes")), subscribed=items(api.get("nodes?independent=false"));
@@ -417,8 +453,8 @@ public final class MainActivity extends Activity {
         formDialog.getWindow().setBackgroundDrawable(shape(card,26));
     }
     private LinearLayout formFields() { LinearLayout v=column();v.setPadding(dp(22),dp(8),dp(22),dp(8));return v; }
-    private void importNodes() {
-        LinearLayout fields=formFields();EditText links=field(fields,L10n.tr("每行一个节点链接"),"",true,false);
+    private void importNodes(String prefill) {
+        LinearLayout fields=formFields();EditText links=field(fields,L10n.tr("每行一个节点链接"),prefill==null?"":prefill,true,false);
         links.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         form(L10n.tr("导入节点"),fields,()->task(L10n.tr("正在导入节点…"),()->{
             JSONArray args=new JSONArray();for(String line:links.getText().toString().split("\\r?\\n"))if(!line.trim().isEmpty()){
@@ -442,7 +478,8 @@ public final class MainActivity extends Activity {
     private void loadSubscriptions() {
         resourceHeading(5,L10n.tr("让节点来源井然有序，更新与管理更从容。"));
         LinearLayout tools=card(L10n.tr("订阅管理"));hint(tools,L10n.tr("添加和更新订阅，集中管理你的代理节点。"));
-        button(tools,L10n.tr("添加订阅"),true,()->subscriptionForm(null));button(tools,L10n.tr("刷新列表"),false,()->showPage(2));
+        paired(tools,L10n.tr("扫码添加"),()->openQrScanner("subscription"),L10n.tr("添加订阅"),()->subscriptionForm(null,"",""));
+        button(tools,L10n.tr("刷新列表"),false,()->showPage(2));
         task(L10n.tr("正在读取订阅…"),()->api.get("subscriptions"),j->{
             JSONArray list=items(j);if(list.length()==0)hint(card(L10n.tr("还没有订阅")),L10n.tr("添加自己的 HTTP 或 HTTPS 订阅地址。"));
             for(int i=0;i<list.length();i++) {
@@ -456,8 +493,14 @@ public final class MainActivity extends Activity {
         });
     }
     private void subscriptionForm(JSONObject existing) {
-        LinearLayout fields=formFields();EditText name=field(fields,L10n.tr("订阅名称"),existing==null?"":existing.optString("tag"),false,false);
-        EditText link=field(fields,L10n.tr("订阅地址（包含凭据）"),existing==null?"":existing.optString("link"),false,true);
+        subscriptionForm(existing, "", "");
+    }
+    private void subscriptionForm(JSONObject existing, String prefillName, String prefillLink) {
+        LinearLayout fields=formFields();
+        String initialName=existing==null?(prefillName==null?"":prefillName):existing.optString("tag");
+        String initialLink=existing==null?(prefillLink==null?"":prefillLink):existing.optString("link");
+        EditText name=field(fields,L10n.tr("订阅名称"),initialName,false,false);
+        EditText link=field(fields,L10n.tr("订阅地址（包含凭据）"),initialLink,false,existing!=null||initialLink.isEmpty());
         Switch useProxy=new Switch(this);useProxy.setText(L10n.tr("通过当前代理更新"));useProxy.setTextColor(ink);useProxy.setChecked(existing!=null&&existing.optBoolean("useProxy"));fields.addView(useProxy);
         form(existing==null?L10n.tr("添加订阅"):L10n.tr("编辑订阅"),fields,()->task(L10n.tr("正在保存订阅…"),()->{
             String url=link.getText().toString().trim();java.net.URI uri=new java.net.URI(url);

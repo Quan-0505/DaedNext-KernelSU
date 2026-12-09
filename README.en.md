@@ -21,7 +21,7 @@
 
 > This project is in **alpha testing**. Compatibility is limited to the devices, system builds and scenarios covered by validation.
 
-The current release is **alpha12 / Manager 0.1.19 / core 3.1.0-android-ksu.9**. It brings in 60 upstream DaeNext commits, reduces Android eBPF map sizes, dry-runs DNS rule validation, fixes direct TCP accounting, and adds native diagnostics and routing tools. Standard KernelSU ZIP installation, a full reboot, and Wi-Fi/5G transitions passed on a OnePlus 13. See the [native tools](android/docs/INSPECTOR.md) and [validation results](android/docs/VALIDATION.md).
+The current release is **alpha13 / Manager 0.1.20 / core 3.1.0-android-ksu.9**. Built on the validated alpha12 core, the native manager adds dependency-free QR code scanning for nodes and subscriptions (live Camera2 scanning with torch and zero-storage-permission gallery decoding, automatically classifying node links and subscription URLs). See the [manager guide](android/manager/README.md), [native tools](android/docs/INSPECTOR.md) and [validation results](android/docs/VALIDATION.md).
 
 ## Overview
 
@@ -60,7 +60,7 @@ Tap the image to open the full-resolution version. Use pinch-to-zoom on mobile.
 | Kernel capabilities | Kernel 5.17+ with compatible eBPF/TC, BTF, veth and network namespaces. Passing the version check does not replace load, attach and traffic validation. |
 | Verified device | OnePlus 13 / PJZ110, Android 17 / SDK 37. |
 | Verified kernel | `6.6.118-android15` AGKI, SELinux Enforcing. |
-| Current release | Package `v0.1.0-alpha12`, Manager `0.1.19`, core `3.1.0-android-ksu.9`. |
+| Current release | Package `v0.1.0-alpha13`, Manager `0.1.20`, core `3.1.0-android-ksu.9`. |
 
 On a OnePlus 13, alpha12 passed standard KernelSU ZIP installation, cellular cold boot, and round trips between Wi-Fi and 5G. The upgrade retained accounts, configuration, nodes, subscriptions and Wi-Fi policies. Tests covered direct IPv4 and IPv6, IPv4-only overseas proxying, and private network access through WireGuard over IPv6.
 
@@ -72,14 +72,14 @@ Vendor restrictions prevent cgroup attachment on the verified device, so avoid `
 
 Download the ARM64 ZIP from the [latest release](https://github.com/Quan-0505/DaedNext-KernelSU/releases/latest), install it through KernelSU, then reboot.
 
-Current release asset: [`DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-KernelSU-v0.1.0-alpha12-arm64.zip). Releases provide two assets: the module ZIP and a standalone APK.
+Current release asset: [`DaedNext-KernelSU-v0.1.0-alpha13-arm64.zip`](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha13/DaedNext-KernelSU-v0.1.0-alpha13-arm64.zip). Releases provide two assets: the module ZIP and a standalone APK.
 
-Standalone app: [DaedNext-Manager-v0.1.19.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha12/DaedNext-Manager-v0.1.19.apk). The same ZIP also includes `manager/DaedNext-Manager.apk`. Extract and install it, grant **DaedNext** superuser access in KernelSU, then open the app. Existing accounts, nodes, subscriptions and Wi-Fi policies are retained. The module does not install the app automatically. See the [Android manager guide](android/manager/README.md).
+Standalone app: [DaedNext-Manager-v0.1.20.apk](https://github.com/Quan-0505/DaedNext-KernelSU/releases/download/v0.1.0-alpha13/DaedNext-Manager-v0.1.20.apk). The same ZIP also includes `manager/DaedNext-Manager.apk`. Extract and install it, grant **DaedNext** superuser access in KernelSU, then open the app. Existing accounts, nodes, subscriptions and Wi-Fi policies are retained. The module does not install the app automatically. See the [Android manager guide](android/manager/README.md).
 
 | Asset | SHA-256 |
 | --- | --- |
-| ARM64 module ZIP | `c8b6392df63f0920fa069c9ab09ec4e1f8818fd069491d4382faacfdc9b3638e` |
-| Manager APK | `6605f7a831aa15857256785a42687b79a8906a5e3a66f41e72119b3eff38b2aa` |
+| ARM64 module ZIP | `c415f0c5514cb6aea3fd3064dd48d8e8f6fd7b1482f6a10dc66447dd20592ef2` |
+| Manager APK | `4131d1ff845d5cd606461050d72d02da5755a728a1e5a88ee78de5736320298d` |
 
 Stop other transparent proxy cores or VPNs before installation. The module checks for conflicting processes, but that check does not cover every possible competing proxy.
 

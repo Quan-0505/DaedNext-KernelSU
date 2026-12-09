@@ -49,6 +49,7 @@ jobs:
           python3 android/manager/test-metrics.py
           python3 android/manager/test-diagnostics.py
           python3 android/manager/test-inspector.py
+          python3 android/manager/test-qr.py
           python3 android/manager/test-l10n.py
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' >/dev/null
           python3 android/manager/build.py --unsigned
